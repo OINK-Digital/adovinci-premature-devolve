@@ -1,0 +1,80 @@
+# AdoVinci local API, format 1
+
+Start `adovinci api Trip.ado` and keep stdin open. Send one UTF-8 JSON object per line. Each line returns one object with ok and result, or ok false and error. Progress for synchronous exports goes to stderr. Paths supplied to import, render, attach and relink resolve from the caller's directory. Paths stored inside a project are relative to that project when possible. No listener or credentials are involved. Use trusted local projects only.
+
+## First sequence
+
+From the repository root in PowerShell, using a new project name, send the following here-string to the packaged executable.
+
+```powershell
+@'
+{"action":"create"}
+{"action":"apply","revision":0,"ops":[{"op":"title","value":"Departure"},{"op":"place","value":{"id":"intro","track":"T1","text":"Leaving home","start":0,"len":90,"fade":12,"fade_out":12}}]}
+{"action":"timeline"}
+{"action":"render","options":{"width":640,"height":360,"preview":true},"path":"review.mp4"}
+'@ | .\dist\AdoVinci\adovinci.exe api Departure.ado
+```
+
+Every mutation except create requires the current revision. Fetch info first. A stale revision rejects the entire request. A successful apply saves immediately and represents one undo step. The desktop polls for new revisions. A validation error includes the zero-based operation position. Validate runs the same edits on a copy. IDs omitted when adding objects are generated each time, so assign your own IDs when referencing new objects in a batch. Use letters, digits, underscores and hyphens only.
+
+## Read and manage
+
+| action | Request fields and result |
+| --- | --- |
+| create, open, info | New .ado without overwrite, full project, or compact summary and settings. Unsaved is false for committed state. |
+| checkpoint, undo, redo | Supply revision. Undo and redo advance revision numbers. |
+| versions, restore | List snapshot numbers. To restore use revision and ops containing the single target number. |
+| timeline | Optional start, end or clip id. Returns intersecting clips, tracks, markers and effect presets. |
+| import | revision, paths array of files and directories. Returns added IDs and duplicate candidates. Import is transactional. Explicitly schedule proxy and analyze after CLI imports. |
+| media | No id returns a chronological summary. Optional query searches camera, name, bin, session and tags. Supply id for full metadata including original streams. |
+| proxy | revision and media id. force rebuilds. draft selects geometric dual-fisheye preview for INSV. |
+| attach | revision, id, path and key of path, sphere or proxy. Original relink checks sampled fingerprints. |
+| cleanup | revision. Removes superseded generated proxies. Older history may require regeneration. |
+| relink | revision and path to a directory containing missing originals. |
+| analyze, transcribe | id. Generate or reuse the local index or optional whisper.cpp transcript. |
+| analysis, transcript | id and optional JSON pointer. For arrays use offset and limit. Try /inferred/scenes, /inferred/silence, /waveform_20hz or /transcription. Analysis stores inferred onset candidates, motion differences and thumbnail mean RGB. Audio peak and RMS are in dBFS. |
+| match_grade | id and optional reference media ID. Requires existing analysis. Returns a suggested editable grade from representative RGB means. Omitting reference targets neutral mid-grey. Inspect before applying. |
+| validate, apply | revision and ordered ops array. Both check locks, references, timing and key order. |
+| render | path and options. Supply a media id for a source segment instead of a timeline render. Optional view contains camera parameters for that source. |
+
+For render, analyze, transcribe or proxy add `"background":true`. Keep the same process alive. Poll with `{"action":"job","job":"ID"}` or send `{"action":"cancel","job":"ID"}`. Up to two concurrent jobs. Closing stdin waits for outstanding jobs. A background proxy commit can conflict if the timeline changes. Query info and resubmit from the latest revision. Jobs and their IDs are process-local.
+
+## Edit operations
+
+Times are integer project frames with exclusive ends. A clip's source is the lowest source time in seconds, even in reverse. Speed is a multiplier, negative for reverse and zero for freeze. Track order is bottom to top. A params, keys, effects or other nested field supplied in a patch replaces that whole field. Retrieve the current value before modifying it.
+
+* title, settings, offsets, range, markers and presets use value. Settings accepts a partial object. Set fps before clips exist. Range is [start,end] or null. Offsets is a map of camera or session names to seconds. A marker operation adds a single {frame,label} object.
+* add_track accepts value with id, name and kind of video, audio, title or adjustment. track patches by id, including locked, hidden, mute, solo, gain, pan and height. order takes an array of every track ID. remove_track requires an empty unlocked track.
+* media patches by id. Use bin, tags, rating (-1, 0, 1), camera, session, correction in seconds and after containing a predecessor ID. remove_media requires an unused ID. Prefer import and attach to direct media creation.
+* place, append, insert and overwrite accept a clip in value. Include track, media, start and len. For titles supply text instead of media. Adjustment clips use effects without media. Overlaps composite in insertion order. Insert, overwrite and ripple affect only the addressed track. Linked or grouped changes through the API must enumerate all affected clips in one batch.
+* clip patches by id, move takes start and optional track, trim takes start and end inside the existing interval. split takes frame, optional new_id and new_link. delete, ripple and duplicate take id. Shared nonempty link or group strings define relationships. Clear using empty strings.
+* Clip fields include disabled, speed, params, keys, effects, transition (dissolve, black, white, wipe or slide), fade and fade_out in frames, blend (normal, multiply, screen, overlay, addition). Text fields include font, bold, italic, align, color and background in hex RGB or RGBA without a hash.
+* Numeric params include x, y, scale, rotation, left, right, top, bottom, anchor_x, anchor_y, flip_x, flip_y, opacity, size, shadow, outline, yaw, pitch, roll, fov, zoom, perspective, gain in dB and pan. Rotations use degrees. Crop and anchors use proportions. Keys use clip-relative frames and outgoing linear, smooth, in, out or hold interpolation.
+* Effects are ordered objects with kind, off, params, keys and optional file for a cube LUT. Kinds include grade, curves, lut, blur, sharpen, vignette, stabilize, eq, compress, limit, normalize and duck. Grade controls include exposure, brightness, contrast, saturation, gamma, vibrance, hue, lift, gain, shadows, highlights, whites, blacks, temperature, tint and RGB offsets rs/gs/bs, rm/gm/bm, rh/gh/bh. Curves take r25 through b75 at 25, 50 and 75 percent. Use amount for blur, sharpening, vignette, LUT strength or EQ gain. EQ also takes hz. Put duck on music clips.
+
+## Narrative edit example
+
+Read media and transcript first. Choose source ranges from actual evidence. Replace the example IDs and revision. Send this object compacted onto one line, first as validate, then as apply. The second camera is silent because it has no audio placement. Titles sit above the grade.
+
+```json
+{
+  "action":"validate","revision":4,
+  "ops":[
+    {"op":"place","value":{"id":"speaker","media":"pocket","track":"V1","start":0,"len":240,"link":"intro"}},
+    {"op":"place","value":{"id":"dialogue","media":"pocket","track":"A1","start":0,"len":240,"link":"intro","params":{"gain":-3}}},
+    {"op":"place","value":{"id":"climb","media":"sphere","track":"V2","source":12,"start":60,"len":120,"fade":8,"fade_out":8,"keys":{"yaw":[{"frame":0,"value":0,"ease":"smooth"},{"frame":100,"value":95}]},"params":{"fov":94}}},
+    {"op":"place","value":{"id":"look","track":"FX","start":0,"len":240,"effects":[{"kind":"grade","params":{"saturation":1.08}}]}},
+    {"op":"place","value":{"id":"location","track":"T1","start":10,"len":75,"text":"First light","params":{"y":0.3,"size":60}}}
+  ]
+}
+```
+
+## Output
+
+Use new filenames. MP4/MOV, WAV and PNG select movie, audio and frame modes. Options include start, end (zero uses sequence end), width, height, fps, preview, codec, crf, mbps, kbps, rate and hw_decode. Choose even dimensions. Audio rate accepts 44100, 48000 or 96000. Software codecs are libx264, libx265 and prores_ks. Hardware codecs use h264 or hevc with _nvenc, _qsv, _amf or _videotoolbox suffixes. Availability depends on FFmpeg and drivers.
+
+```json
+{"action":"render","id":"sphere","view":{"yaw":100,"pitch":-8,"fov":85},"options":{"start":360,"end":361,"width":640,"height":360,"preview":true},"path":"direction.png"}
+{"action":"render","options":{"start":60,"end":180,"preview":true},"path":"dialogue.wav"}
+{"action":"render","background":true,"options":{"codec":"libx265","crf":18,"width":3840,"height":2160},"path":"trip.mp4"}
+```

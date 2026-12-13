@@ -7,3 +7,12 @@
 .idea/
 .DS_Store
 Thumbs.db
+
+/target/
+/dist/
+*.ado
+*.ado.lock
+*.ado.data/
+*.ado.history/
+*.insv
+*.lrv

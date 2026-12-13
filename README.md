@@ -1,0 +1,57 @@
+# AdoVinci Premature Devolve
+
+Native offline Rust editor for Windows x64 and Apple Silicon. This is an early development build. Keep independent backups. [Roadmap](docs/PLAN.md) · [Brief](docs/brief.md) · [Agent API](docs/API.md) · [Limitations](docs/STATUS.md)
+
+## First edit
+
+Launch **dist/AdoVinci/adovinci.exe** on this PC. A console accompanies the desktop so the same executable can serve local JSON requests. Leave FFmpeg and FFprobe on PATH. No account or paid AI service is required.
+
+1. Create a project in its own folder. Choose resolution and frame rate under Project before adding clips. The default is 1080p30.
+2. Import files or folders using Media or drag them into the workspace. Select an item for metadata, bin, tags, analysis, proxies and clock correction. Double-click for source preview. Sequence returns to the timeline.
+3. Drag onto a track or select a lane and use Add. Place permits overlap, insert opens a gap, overwrite replaces the covered interval and append uses the track end. Link adds the matching sound to the first unlocked audio track. Turn it off for silent B-roll above dialogue.
+4. Select a clip for timing, transitions, effects and keyframes. Position uses fractions of frame size. Click a diamond to add a key at the playhead. Expand the list for timing and easing. Right-click a property name to copy, paste or reset keys. Overlap the next clip with a fade-in for a dissolve. Use corresponding fades on overlapping audio clips.
+5. Default video order is V1, V2, FX, T1 from bottom to top. Place adjustment clips on FX and titles on T1. Use Raise and Lower to reorder tracks. Select a spherical clip and drag the embedded picture to set orientation. Use yaw, pitch, roll and FOV keys for animated views.
+6. Detach opens an independent monitor. Move it to a second display and double-click for full screen. Escape returns to windowed mode. Turn off Detach to embed it again.
+7. Voiceover lets you monitor a microphone and choose an audio track, countdown and latency. Stop and insert creates an independent WAV. Replace covers the recorded section while retaining older takes.
+8. Export to a new name. Use H.264 or HEVC for MP4, ProRes for MOV, WAV for sound or PNG for one frame. Zero dimensions and FPS inherit project settings. Use libx264 if hardware encoding fails. Final export ignores proxies unless preview use is explicitly selected.
+
+| Keys | Action |
+| --- | --- |
+| Space, J / K / L | Play or pause, shuttle back / stop / forward |
+| Left / Right, Shift + arrow | Step 1 or 10 frames |
+| Home / End | Start or last frame |
+| I / O, M | Mark a range, add marker |
+| B or Ctrl K, Q / W | Split, trim start / end to playhead |
+| Delete, Shift Delete | Delete, ripple delete |
+| Shift click, Ctrl G / Shift Ctrl G | Multi-select, group / ungroup |
+| Ctrl C / V / D | Copy / paste / duplicate |
+| S, F | Snap, detached full screen |
+| Ctrl S / Z / Shift Z | Checkpoint / undo / redo |
+
+Use Command for Ctrl on Mac. Editing text or opening a dialog suspends shortcuts.
+
+## Travel and recovery
+
+Edits save immediately. Trip.ado contains the current JSON project, Trip.ado.history holds previous revisions and undo stacks and Trip.ado.lock coordinates writers. History restores an older revision as a new edit. For a damaged project, copy a numbered JSON snapshot to a fresh .ado filename beside the project. Preserve the original data directory and duplicate it under the new project name for new cache entries.
+
+**Trip.ado.data includes original voice recordings.** Keep this directory with the project. For proxy travel bring active proxies, stills, LUTs, audio, history and recordings. Include externally referenced proxies. Leave large video originals and full-quality stitches at home. Preserve relative paths. Relink by filename and sampled fingerprint searches the project folder and its Media subfolder. Use Relink for other locations. Project → Clear superseded proxies removes old generated previews. Restoring an old revision may then require regenerating a proxy. Copy back with both editors closed and include new commentary.
+
+## Insta360 and transcription
+
+Import the VID recording. Keep LRV files alongside when available. The X4 stores both lenses in one VID. Older paired names are also recognised. A known stitched 2:1 proxy can use the same stem followed by .proxy.mp4. A raw LRV is only used for compatible projections.
+
+For Windows calibration obtain the [Media SDK](https://www.insta360.com/sdk/apply), set INSTA360_SDK_CLI to the full MediaSDKTest path, keep the vendor DLLs beside it, restart the editor and select Rebuild. The adapter requests optical flow and FlowState. SDK compatibility and horizon levelling need verification. Attach sphere accepts an existing full-quality 2:1 stitch.
+
+Without the SDK, Draft 360 attempts a geometric dual-fisheye projection. Expect orientation, seam and stabilisation errors. Final export requires a separate full-quality sphere. On Mac, edit a prepared proxy and reconnect the full sphere on Windows.
+
+Optional transcription needs whisper-cli from whisper.cpp on PATH and WHISPER_MODEL pointing to a local model. Select Transcribe on an asset with audio.
+
+## Local development and packaging
+
+Install stable Rust via rustup. Supply FFmpeg and FFprobe with libx264, libx265, drawtext, freetype, v360 and zscale. Desktop and CLI both use external binaries. Keep versions consistent across machines. Cargo.lock pins Rust dependencies. No hosted CI is required.
+
+Windows needs MSVC C++ Build Tools and a Windows SDK. From PowerShell use `cargo run --locked` for development or `.\scripts\package-windows.ps1` for a local package.
+
+Apple Silicon needs Xcode command line tools, native arm64 Rust and FFmpeg. Install the target with `rustup target add aarch64-apple-darwin`. Run `bash scripts/package-macos.sh` from the repository root. The app recognises Homebrew tool paths. The script signs locally using an ad hoc signature.
+
+Both scripts write to dist. External tools, licences, models and vendor binaries are separate. Public release requires a distribution review. Backend tests use `cargo test --lib --locked` and local FFmpeg.

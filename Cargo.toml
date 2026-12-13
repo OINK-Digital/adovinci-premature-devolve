@@ -1,0 +1,25 @@
+[package]
+name = "adovinci"
+version = "0.1.0"
+edition = "2024"
+default-run = "adovinci"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fs2 = "0.4"
+tempfile = "3"
+blake3 = "1"
+pathdiff = "0.2"
+walkdir = "2"
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+rfd = "0.15"
+cpal = "0.15"
+hound = "3.5"
+uuid = { version = "1", features = ["v4"] }
+dunce = "1"
+display-info = "0.5"
