@@ -1,0 +1,9 @@
+# Local configuration
+.env
+.env.*
+!.env.example
+
+# Editor and OS files
+.idea/
+.DS_Store
+Thumbs.db
