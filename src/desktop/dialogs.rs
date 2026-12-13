@@ -383,10 +383,9 @@ impl Editor {
                             ],
                         )
                     }
-                    if ui.button("Clear superseded proxies").on_hover_text("Older revisions may need proxy regeneration. Current media and voiceovers are retained.").clicked(){
- self.status=match self.store.as_ref().unwrap().clear_unused(self.p.revision){Ok(n)=>format!("Freed {:.1} MB",n as f64/1e6),Err(e)=>e.to_string()};
- }
- label(ui, "CLOCK CORRECTIONS");
+                    ui.separator();
+                    self.transfer_controls(ui);
+                    label(ui, "CLOCK CORRECTIONS");
                     let mut offsets = self.p.offsets.clone();
                     let names: std::collections::BTreeSet<_> = self
                         .p
@@ -430,9 +429,9 @@ impl Editor {
                     }
                 }
                 "History" => {
-                    let versions=self.store.as_ref().unwrap().versions().unwrap_or_default();
-                    for n in versions.into_iter().rev(){
-                        if ui.button(format!("Restore revision {n}")).clicked(){
+                    let versions = self.store.as_ref().unwrap().versions().unwrap_or_default();
+                    for n in versions.into_iter().rev() {
+                        if ui.button(format!("Restore revision {n}")).clicked() {
                             self.change("restore", vec![json!(n)]);
                             self.dialog.clear();
                             break;
@@ -453,6 +452,62 @@ impl Editor {
             }
             self.voice.arm = None;
             self.voice.mic = None
+        }
+    }
+    fn transfer_controls(&mut self, ui: &mut Ui) {
+        label(ui, "TRAVEL");
+        let traveling = self
+            .store
+            .as_ref()
+            .unwrap()
+            .data()
+            .join("travel.json")
+            .exists();
+        if traveling {
+            ui.label("Travel copy. Keep this folder together, including all new recordings. Import your edits from the original desktop project.");
+        } else {
+            let ready = self.jobs.is_empty() && self.job.is_none();
+            ui.label("Finish proxy generation first. Keep the desktop project unchanged until your return.");
+            ui.add_enabled_ui(ready, |ui| {
+                if ui.button("Prepare travel folder").clicked() {
+                    if let Some(path) = FileDialog::new().pick_folder() {
+                        self.jobs.push_front(Task::Transfer {
+                            pack: true,
+                            revision: self.p.revision,
+                            path,
+                        });
+                        self.player.stop();
+                        self.dialog.clear()
+                    }
+                }
+                if ui
+                    .button("Import travel edits…")
+                    .on_hover_text(
+                        "Select Travel.ado. Applies the returned timeline as one undoable edit.",
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = dialog().pick_file() {
+                        self.jobs.push_front(Task::Transfer {
+                            pack: false,
+                            revision: self.p.revision,
+                            path,
+                        });
+                        self.player.stop();
+                        self.dialog.clear()
+                    }
+                }
+            });
+            if !ready {
+                ui.small("Waiting for processing to finish");
+            }
+        }
+        let clear=ui.button("Clear superseded proxies").on_hover_text("Older revisions may need proxy regeneration. Current media and voiceovers are retained.");
+        if clear.clicked() {
+            self.status = match self.store.as_ref().unwrap().clear_unused(self.p.revision) {
+                Ok(n) => format!("Freed {:.1} MB", n as f64 / 1e6),
+                Err(e) => e.to_string(),
+            };
         }
     }
     fn voice_ui(&mut self, ui: &mut Ui) {

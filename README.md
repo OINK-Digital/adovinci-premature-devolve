@@ -36,6 +36,13 @@ Edits save immediately. Trip.ado contains the current JSON project, Trip.ado.his
 
 **Trip.ado.data includes original voice recordings.** Keep this directory with the project. For proxy travel bring active proxies, stills, LUTs, audio, history and recordings. Include externally referenced proxies. Leave large video originals and full-quality stitches at home. Preserve relative paths. Relink by filename and sampled fingerprint searches the project folder and its Media subfolder. Use Relink for other locations. Project → Clear superseded proxies removes old generated previews. Restoring an old revision may then require regenerating a proxy. Copy back with both editors closed and include new commentary.
 
+### Prepare a proxy-only trip
+
+1. Finish processing. Every motion clip in the library needs an attached or generated proxy. With the original project open, use **Project → Prepare travel folder** and choose a destination. The editor creates a unique AdoVinci-Travel folder containing Travel.ado, video proxies, original audio and stills, LUTs and cached analysis. Full video originals and full-resolution stitches stay on the desktop.
+2. Move that entire folder to the other machine. Keep Proxy enabled. The offline status of full video originals is expected. Preserve Travel.ado.data/travel.json and the original desktop project. Changes to the desktop revision, including checkpoints, prevent automatic import.
+3. Edit Travel.ado and record narration normally. If you import additional files on the road, put them inside the folder before importing so they remain available on return. Close the travel editor and bring the whole folder back.
+4. Open the unchanged original desktop project. Use **Project → Import travel edits** and choose the returned Travel.ado. The editor reconnects known source paths, copies new media, preserves available index files and imports the timeline as one undoable revision. Keep both projects if a conflict is reported. The editor does not merge independent revisions.
+
 **Processing controls** — Pause retains an active FFmpeg proxy encode in memory. Resume continues the same file. Playback automatically suspends proxy output and indexing. Exports wait between segments. Vendor stitching and transcription may finish their current subprocess before pausing. Cancel discards the unfinished output. Closing the application ends the in-memory queue.
 
 ## Insta360 and transcription

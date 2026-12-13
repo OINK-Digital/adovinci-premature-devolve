@@ -389,3 +389,163 @@ fn recovery_skips_broken_snapshots_and_preserves_originals() -> Result<()> {
     assert_eq!(s.recover(None)?.1, 1);
     Ok(())
 }
+
+#[test]
+fn travel_round_trip_preserves_camera_keys_and_brings_back_voice() -> Result<()> {
+    let home = tempdir()?;
+    let removable = tempdir()?;
+    let away = tempdir()?;
+    let s = Store::new(home.path().join("trip.ado"))?;
+    let mut p = s.create()?;
+    p.settings.proxy_width = 160;
+    let cancel = Cancel::default();
+    let source = home.path().join("clip.mp4");
+    run(
+        ff().args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=320x160:rate=30:duration=2",
+            "-c:v",
+            "libx264",
+        ])
+        .arg(&source),
+        &cancel,
+    )?;
+    let mut m = probe(&s, &source)?;
+    m.spherical = true;
+    let original = m.path.clone();
+    m.proxy = prepare(&s, &m, &p.settings, &cancel, false)?["proxy"]
+        .as_str()
+        .unwrap()
+        .into();
+    analyze(&s, &m, &cancel)?;
+    fs::write(home.path().join("look.cube"), b"preset")?;
+    s.change(
+        0,
+        "apply",
+        &[
+            json!({"op":"add_media","value":m}),
+            json!({"op":"place","value":{"id":"camera","track":"V1","media":m.id,"len":30}}),
+            json!({"op":"presets","value":{"creative":[{"kind":"lut","file":"look.cube"}]}}),
+        ],
+    )?;
+    let result = api::call(
+        &s,
+        &json!({"action":"travel","revision":1,"path":removable.path()}),
+        &cancel,
+        |_| {},
+    )?;
+    let packed = std::path::Path::new(result["path"].as_str().unwrap());
+    let moved = away.path().join("Moved project");
+    fs::rename(packed.parent().unwrap(), &moved)?;
+    let travel = Store::new(moved.join("Travel.ado"))?;
+    let q = travel.read()?;
+    assert_eq!(q.revision, 0);
+    assert!(travel.locate(&q.media[0], false).is_err());
+    assert!(travel.locate(&q.media[0], true)?.starts_with(&moved));
+    assert!(cache(&travel, &q.media[0]).join("index.json").exists());
+    assert_eq!(
+        fs::read(travel.resolve(&q.presets["creative"][0].file))?,
+        b"preset"
+    );
+    let voice = travel.data().join("Recordings").join("take.wav");
+    fs::create_dir_all(voice.parent().unwrap())?;
+    run(
+        ff().args(["-f", "lavfi", "-i", "sine=duration=1:sample_rate=48000"])
+            .arg(&voice),
+        &cancel,
+    )?;
+    let take = probe(&travel, &voice)?;
+    let analysis = analyze(&travel, &take, &cancel)?;
+    let keys = json!({"yaw":[{"frame":0,"value":-10,"ease":"smooth"},{"frame":29,"value":70}]});
+    let edit = travel.change(
+        0,
+        "apply",
+        &[
+            json!({"op":"clip","id":"camera","value":{"keys":keys}}),
+            json!({"op":"add_media","value":take}),
+            json!({"op":"place","value":{"id":"commentary","track":"A2","media":take.id,"len":30}}),
+        ],
+    )?;
+    let options = Output {
+        width: 160,
+        height: 90,
+        ..Default::default()
+    };
+    export(
+        &travel,
+        &edit,
+        Output {
+            preview: true,
+            ..options.clone()
+        },
+        &moved.join("review.mp4"),
+        &cancel,
+        |_| {},
+    )?;
+    assert!(
+        export(
+            &travel,
+            &edit,
+            options.clone(),
+            &moved.join("final.mp4"),
+            &cancel,
+            |_| {}
+        )
+        .is_err()
+    );
+    let result = api::call(
+        &s,
+        &json!({"action":"return","path":travel.0,"revision":1}),
+        &cancel,
+        |_| {},
+    )?;
+    assert_eq!(result["revision"], 2);
+    let p = s.read()?;
+    assert_eq!(p.media[0].path, original);
+    assert_eq!(p.clips[0].at("yaw", 29., 0.), 70.);
+    let copied = s.locate(p.asset(&take.id)?, false)?;
+    assert!(copied.starts_with(home.path()));
+    assert_eq!(fs::read(&voice)?, fs::read(&copied)?);
+    assert!(crate::travel::bring_back(&s, 2, &travel.0, &cancel, |_| {}).is_err());
+    away.close()?;
+    let local = api::call(
+        &s,
+        &json!({"action":"analysis","id":take.id}),
+        &cancel,
+        |_| {},
+    )?;
+    assert_eq!(local, analysis);
+    assert_eq!(
+        fs::read(s.resolve(&p.presets["creative"][0].file))?,
+        b"preset"
+    );
+    let final_path = home.path().join("final.mp4");
+    export(&s, &p, options, &final_path, &cancel, |_| {})?;
+    assert!(probe(&s, &final_path)?.audio);
+    assert_eq!(s.change(2, "undo", &[])?.clips.len(), 1);
+    assert_eq!(s.change(3, "redo", &[])?.clips.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn missing_proxy_and_concurrent_return_never_replace_desktop() -> Result<()> {
+    let home = tempdir()?;
+    let target = tempdir()?;
+    let s = Store::new(home.path().join("desktop.ado"))?;
+    s.create()?;
+    let cancel = Cancel::default();
+    s.change(0,"apply",&[json!({"op":"add_media","value":{"id":"offline","name":"offline.mov","width":100,"height":100}})])?;
+    assert!(crate::travel::pack(&s, 1, target.path(), &cancel, |_| {}).is_err());
+    assert_eq!(fs::read_dir(target.path())?.count(), 0);
+    s.change(1, "apply", &[json!({"op":"remove_media","id":"offline"})])?;
+    let copy = crate::travel::pack(&s, 2, target.path(), &cancel, |_| {})?;
+    let travel = Store::new(&copy)?;
+    travel.change(0, "apply", &[json!({"op":"title","value":"away"})])?;
+    s.change(2, "apply", &[json!({"op":"title","value":"new home edit"})])?;
+    assert!(crate::travel::bring_back(&s, 3, &copy, &cancel, |_| {}).is_err());
+    assert_eq!(s.read()?.title, "new home edit");
+    assert_eq!(travel.read()?.title, "away");
+    Ok(())
+}

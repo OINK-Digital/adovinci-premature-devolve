@@ -43,7 +43,10 @@ impl Session {
         }
         if req["background"] == true {
             ensure!(
-                matches!(action, "render" | "proxy" | "transcribe" | "analyze"),
+                matches!(
+                    action,
+                    "render" | "proxy" | "transcribe" | "analyze" | "travel" | "return"
+                ),
                 "unsupported background request"
             );
             ensure!(

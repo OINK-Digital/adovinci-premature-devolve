@@ -48,6 +48,11 @@ fn tc(frame: i64, fps: f64) -> String {
 }
 #[derive(Clone)]
 enum Task {
+    Transfer {
+        pack: bool,
+        revision: u64,
+        path: PathBuf,
+    },
     Scan(Vec<PathBuf>),
     Import(PathBuf),
     Process(String, String),
@@ -360,6 +365,12 @@ impl Editor {
         };
         let Some(s) = self.store.clone() else { return };
         let name = match &task {
+            Task::Transfer { pack, .. } => if *pack {
+                "Preparing travel copy"
+            } else {
+                "Importing travel edits"
+            }
+            .into(),
             Task::Scan(_) => "Scanning folders".into(),
             Task::Import(f) => format!(
                 "Import {}",
@@ -386,6 +397,32 @@ impl Editor {
         thread::spawn(move || {
             let res = (|| -> Result<Msg> {
                 match task {
+                    Task::Transfer {
+                        pack,
+                        revision,
+                        path,
+                    } => {
+                        let progress = |v| {
+                            let _ = tx.send(Msg::Progress(v));
+                            ctx.request_repaint();
+                        };
+                        if pack {
+                            let path =
+                                adovinci::travel::pack(&s, revision, &path, &cancel, progress)?;
+                            Ok(Msg::Done(format!(
+                                "Travel copy ready   /   {}",
+                                path.display()
+                            )))
+                        } else {
+                            let project = adovinci::travel::bring_back(
+                                &s, revision, &path, &cancel, progress,
+                            )?;
+                            Ok(Msg::Done(format!(
+                                "Travel edits saved   /   Revision {}",
+                                project.revision
+                            )))
+                        }
+                    }
                     Task::Scan(list) => Ok(Msg::Scanned(files(&list))),
                     Task::Import(f) => Ok(Msg::Added(probe(&s, &f)?)),
                     Task::Process(id, k) => {

@@ -161,6 +161,18 @@ impl Store {
         Ok(p)
     }
     pub fn change(&self, rev: u64, action: &str, ops: &[Value]) -> Result<Project> {
+        self.transaction(rev, action, ops, None)
+    }
+    pub(crate) fn replace_from_trip(&self, base: &Project, trip: Project) -> Result<Project> {
+        self.transaction(base.revision, "return", &[], Some((base, trip)))
+    }
+    fn transaction(
+        &self,
+        rev: u64,
+        action: &str,
+        ops: &[Value],
+        trip: Option<(&Project, Project)>,
+    ) -> Result<Project> {
         let _lock = self.lock()?;
         let old = self.read()?;
         ensure!(
@@ -175,6 +187,16 @@ impl Store {
             Default::default()
         };
         let next = match action {
+            "return" => {
+                let (base, project) = trip.context("travel baseline required")?;
+                ensure!(
+                    serde_json::to_vec(&old)? == serde_json::to_vec(base)?,
+                    "desktop changed during return"
+                );
+                undo.push(rev);
+                redo.clear();
+                project
+            }
             "undo" | "redo" | "restore" => {
                 let n = match action {
                     "undo" => {

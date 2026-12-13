@@ -30,6 +30,8 @@ Every edit to an existing project requires the current revision. Recovery create
 | media | No id returns a chronological summary. Optional query searches camera, name, bin, session and tags. Supply id for full metadata including original streams. |
 | proxy | revision and media id. force rebuilds. draft selects geometric dual-fisheye preview for INSV. |
 | attach | revision, id, path and key of path, sphere or proxy. Original relink checks sampled fingerprints. |
+| travel | revision and path of an existing destination directory. Creates a unique portable folder. Returns the path of Travel.ado. Requires proxies for every motion clip. |
+| return | Desktop revision and path of the returned Travel.ado. Checks the desktop baseline, copies new recordings and applies a single undoable revision. Keep new imported originals accessible until it finishes. |
 | cleanup | revision. Removes superseded generated proxies. Older history may require regeneration. |
 | relink | revision and path to a directory containing missing originals. |
 | analyze, transcribe | id. Generate or reuse the local index or optional whisper.cpp transcript. |
@@ -38,7 +40,7 @@ Every edit to an existing project requires the current revision. Recovery create
 | validate, apply | revision and ordered ops array. Both check locks, references, timing and key order. |
 | render | path and options. Supply a media id for a source segment instead of a timeline render. Optional view contains camera parameters for that source. |
 
-For render, analyze, transcribe or proxy add `"background":true`. Keep the same process alive. Poll with `{"action":"job","job":"ID"}` or send `{"action":"cancel","job":"ID"}`. Use pause and resume with the same job field. A proxy job blocks its output reader when paused, and reports fractional progress while encoding. Other tasks pause at processing boundaries. Up to two concurrent jobs. Closing stdin resumes paused jobs and waits for outstanding jobs. A background proxy commit can conflict if the timeline changes. Query info and resubmit from the latest revision. Jobs and their IDs are process-local.
+For render, analyze, transcribe, proxy, travel or return add `"background":true`. Keep the same process alive. Poll with `{"action":"job","job":"ID"}` or send `{"action":"cancel","job":"ID"}`. Use pause and resume with the same job field. A proxy job blocks its output reader when paused, and reports fractional progress while encoding. Other tasks pause at processing boundaries. Up to two concurrent jobs. Closing stdin resumes paused jobs and waits for outstanding jobs. A background proxy commit can conflict if the timeline changes. Query info and resubmit from the latest revision. Jobs and their IDs are process-local.
 
 ## Edit operations
 

@@ -69,6 +69,10 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
         Ok(serde_json::from_slice(&fs::read(cache(s, m).join(file))?)?)
     };
     match action {
+        "travel" => Ok(json!({"path":crate::travel::pack(s,rev()?,&path()?,cancel,progress)?})),
+        "return" => Ok(
+            json!({"revision":crate::travel::bring_back(s,rev()?,&path()?,cancel,progress)?.revision}),
+        ),
         "match_grade" => {
             let rgb = |id: &str| -> Result<[f64; 3]> {
                 let v: Value = serde_json::from_slice(
