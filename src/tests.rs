@@ -705,3 +705,323 @@ fn timed_dialogue_and_cutaways() -> Result<()> {
     assert_eq!(s.change(2, "undo", &[])?.clips.len(), 4);
     Ok(())
 }
+
+fn marker_source(s: &Store, rate: u32) -> Result<Media> {
+    let path = s.root().join("sync.wav");
+    let mut w = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for i in 0..rate * 3 {
+        let pulse = if (rate..rate + rate / 10).contains(&i) {
+            if (i / 25) % 2 == 0 {
+                18000i16
+            } else {
+                -18000i16
+            }
+        } else {
+            0
+        };
+        w.write_sample(pulse)?;
+        w.write_sample(pulse)?;
+    }
+    w.finalize()?;
+    probe(s, &path)
+}
+
+#[test]
+fn long_fractional_audio_export() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Long.ado"))?;
+    let mut p = s.create()?;
+    let fps = 30000. / 1001.;
+    p.settings.fps = fps;
+    let rate = 44100;
+    let m = marker_source(&s, rate)?;
+    p.media.push(m.clone());
+    let start = 17;
+    let end = start + (fps * 480.).round() as i64;
+    let frames = |f: i64| (f as f64 * rate as f64 * 1001. / 30000.).round() as i64;
+    let mut expected = vec![];
+    // Each one-second pulse onset crosses a new 30 s processing boundary.
+    for i in 1..=15 {
+        let at = start + i * 899 - 30;
+        p.clips.push(Clip {
+            media: m.id.clone(),
+            track: "A1".into(),
+            start: at,
+            len: 80,
+            ..Default::default()
+        });
+        expected.push(frames(at) - frames(start) + rate as i64);
+    }
+    p.validate()?;
+    let out = tmp.path().join("long.wav");
+    export(
+        &s,
+        &p,
+        Output {
+            start,
+            end,
+            rate,
+            ..Default::default()
+        },
+        &out,
+        &Cancel::default(),
+        |_| {},
+    )?;
+    let mut r = hound::WavReader::open(out)?;
+    assert_eq!(r.duration() as i64, frames(end) - frames(start));
+    let mut actual = vec![];
+    for &target in &expected {
+        r.seek((target - 100) as u32)?;
+        let first = r
+            .samples::<i32>()
+            .step_by(2)
+            .take(200)
+            .position(|v| v.unwrap().abs() > 100_000)
+            .expect("missing sync pulse");
+        actual.push(target - 100 + first as i64);
+    }
+    println!(
+        "{} samples per channel, onset errors in samples: {:?}",
+        r.duration(),
+        actual
+            .iter()
+            .zip(&expected)
+            .map(|(x, y)| x - y)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+fn reverse_and_tempo_onsets() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Rate.ado"))?;
+    let mut p = s.create()?;
+    let m = marker_source(&s, 48000)?;
+    p.media.push(m.clone());
+    for (i, speed) in [2., 0.5, -1., -2.].into_iter().enumerate() {
+        p.clips.push(Clip {
+            media: m.id.clone(),
+            track: "A1".into(),
+            start: i as i64 * 180,
+            len: (90. / f64::abs(speed)) as i64,
+            speed,
+            ..Default::default()
+        });
+    }
+    p.validate()?;
+    let out = tmp.path().join("tempo.wav");
+    export(&s, &p, Output::default(), &out, &Cancel::default(), |_| {})?;
+    let mut r = hound::WavReader::open(out)?;
+    for (i, expected) in [0.5, 2., 1.9, 0.95].into_iter().enumerate() {
+        r.seek(i as u32 * 6 * 48000)?;
+        let first = r
+            .samples::<i32>()
+            .step_by(2)
+            .position(|v| v.unwrap().abs() > 100_000)
+            .unwrap();
+        let error = first as f64 / 48000. - expected;
+        println!("clip {i}, onset error {:.3} ms", error * 1000.);
+        assert!(error.abs() < 0.001);
+    }
+    // Check the optional pitch-preserving mode by counting cycles in the
+    // middle of the 960 Hz marker after stretching it to half speed.
+    p.clips[1].params.insert("preserve_pitch".into(), 1.);
+    let out = tmp.path().join("pitch.wav");
+    export(
+        &s,
+        &p,
+        Output {
+            start: 180,
+            end: 360,
+            ..Default::default()
+        },
+        &out,
+        &Cancel::default(),
+        |_| {},
+    )?;
+    let mut r = hound::WavReader::open(out)?;
+    r.seek(98400)?;
+    let samples = r
+        .samples::<i32>()
+        .step_by(2)
+        .take(2400)
+        .collect::<Result<Vec<_>, _>>()?;
+    let cycles = samples.windows(2).filter(|w| w[0] <= 0 && w[1] > 0).count();
+    assert!((46..=50).contains(&cycles), "{cycles} cycles in 50 ms");
+    Ok(())
+}
+
+#[test]
+fn fractional_mux_timing() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Mux.ado"))?;
+    let mut p = s.create()?;
+    let fps = 30000. / 1001.;
+    p.settings.fps = fps;
+    let m = marker_source(&s, 48000)?;
+    p.media.push(m.clone());
+    let start = 11;
+    let end = 2777;
+    let at = 2691;
+    p.clips.push(Clip {
+        media: m.id.clone(),
+        track: "A1".into(),
+        start: at,
+        len: 80,
+        ..Default::default()
+    });
+    p.validate()?;
+    let dest = tmp.path().join("timing.mp4");
+    let output_fps = 24.;
+    export(
+        &s,
+        &p,
+        Output {
+            start,
+            end,
+            width: 32,
+            height: 32,
+            fps: output_fps,
+            ..Default::default()
+        },
+        &dest,
+        &Cancel::default(),
+        |_| {},
+    )?;
+    let meta = probe(&s, &dest)?;
+    let streams = meta.metadata["streams"].as_array().unwrap();
+    let video = streams.iter().find(|v| v["codec_type"] == "video").unwrap();
+    let audio = streams.iter().find(|v| v["codec_type"] == "audio").unwrap();
+    let duration = (end - start) as f64 / fps;
+    let count = video["nb_frames"].as_str().unwrap().parse::<i64>()?;
+    let video_seconds = video["duration"].as_str().unwrap().parse::<f64>()?;
+    let audio_seconds = audio["duration"].as_str().unwrap().parse::<f64>()?;
+    println!("requested {duration}, video {video_seconds}, audio {audio_seconds}, frames {count}");
+    assert_eq!(count, (duration * output_fps).round() as i64);
+    assert!((video_seconds - duration).abs() <= 0.5 / output_fps + 0.0001);
+    assert!((audio_seconds - duration).abs() < 0.001);
+    let audio = ff()
+        .arg("-i")
+        .arg(&dest)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"])
+        .output()?;
+    assert!(audio.status.success());
+    let first = audio
+        .stdout
+        .chunks_exact(2)
+        .position(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs() > 5000)
+        .unwrap();
+    let delta = first as f64 / 48000. - (at - start) as f64 / fps - 1.;
+    println!("AAC marker timing error {:.3} ms", delta * 1000.);
+    assert!(delta.abs() < 0.001);
+    Ok(())
+}
+
+#[test]
+fn delayed_camera_audio_survives_seeks_and_analysis() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Delay.ado"))?;
+    let mut p = s.create()?;
+    let pulse = marker_source(&s, 48000)?;
+    let path = tmp.path().join("delayed.mov");
+    let cancel = Cancel::default();
+    run(
+        ff().args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x32:r=30:d=4",
+            "-itsoffset",
+            "0.4",
+            "-i",
+        ])
+        .arg(s.resolve(&pulse.path))
+        .args(["-c:v", "libx264", "-c:a", "pcm_s16le"])
+        .arg(&path),
+        &cancel,
+    )?;
+    let mut m = probe(&s, &path)?;
+    let index = analyze(&s, &m, &cancel)?;
+    let peak = index["waveform_20hz"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|v| v.as_u64().unwrap() > 80)
+        .unwrap();
+    assert_eq!(peak, 28);
+    p.settings.proxy_width = 64;
+    let proxy = prepare(&s, &m, &p.settings, &cancel, false)?;
+    m.proxy = proxy["proxy"].as_str().unwrap().into();
+    p.media.push(m.clone());
+    p.clips.push(Clip {
+        media: m.id.clone(),
+        track: "A1".into(),
+        len: 120,
+        ..Default::default()
+    });
+    for preview in [false, true] {
+        for start in [0, 6, 21] {
+            let dest = tmp.path().join(format!("at-{preview}-{start}.wav"));
+            export(
+                &s,
+                &p,
+                Output {
+                    start,
+                    end: 60,
+                    preview,
+                    ..Default::default()
+                },
+                &dest,
+                &cancel,
+                |_| {},
+            )?;
+            let mut r = hound::WavReader::open(dest)?;
+            let onset = r
+                .samples::<i32>()
+                .step_by(2)
+                .position(|v| v.unwrap().abs() > 1_000_000)
+                .unwrap();
+            let expected = (42 - start) * 1600;
+            println!("preview {preview}, frame {start}, expected {expected}, observed {onset}");
+            assert!(expected.abs_diff(onset as i64) < 48);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mix_measurement_finds_overloads_before_encoding() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Review.ado"))?;
+    s.create()?;
+    let m = marker_source(&s, 48000)?;
+    s.change(0,"apply",&[json!({"op":"add_media","value":m}),
+        json!({"op":"place","value":{"media":m.id,"track":"A1","len":90}}),
+        json!({"op":"place","value":{"media":m.id,"track":"A2","len":90,"params":{"pan":-1.0}}})])?;
+    let query = |q| api::call(&s, &q, &Cancel::default(), |_| {});
+    let mix = query(json!({"action":"measure","options":{"start":15,"end":60}}))?;
+    println!("{mix}");
+    let audio = &mix["audio"];
+    assert_eq!(audio["samples_per_channel"], 72000);
+    assert_eq!(audio["left"]["first_full_scale_frame"], 30);
+    assert_eq!(audio["left"]["full_scale_samples"], 4800);
+    assert!(audio["left"]["peak_dbfs"].as_f64().unwrap() > 0.);
+    assert_eq!(audio["right"]["full_scale_samples"], 0);
+    let single = query(json!({"action":"measure","id":m.id}))?;
+    assert_eq!(single["audio"]["left"]["full_scale_samples"], 0);
+    let quiet = query(json!({"action":"measure","options":{"start":0,"end":15}}))?;
+    assert_eq!(quiet["audio"]["left"]["peak_dbfs"], serde_json::Value::Null);
+    assert_eq!(s.read()?.revision, 1);
+    assert!(query(json!({"action":"measure","audio":false,"frames":[90]})).is_err());
+    Ok(())
+}

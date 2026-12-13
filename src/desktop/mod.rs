@@ -57,13 +57,15 @@ enum Task {
     Scan(Vec<PathBuf>),
     Import(PathBuf),
     Process(String, String),
-    Export(Output, PathBuf),
+    Measure(Output, u64),
+    Export(Output, PathBuf, u64),
 }
 enum Msg {
     Scanned(Vec<PathBuf>),
     Added(Media),
     Ready(String, Value, String),
     Done(String),
+    Measured(Value),
     Progress(f64),
     Error(String),
 }
@@ -126,6 +128,7 @@ pub struct Editor {
     paused: bool,
     dialog: String,
     output: Output,
+    mix_report: Option<Value>,
     format: String,
     detach: bool,
     full: bool,
@@ -180,6 +183,7 @@ impl Editor {
             paused: false,
             dialog: String::new(),
             output: Default::default(),
+            mix_report: None,
             format: "mp4".into(),
             detach: false,
             full: false,
@@ -215,6 +219,8 @@ impl Editor {
                 self.job = None;
                 self.jobs.clear();
                 self.dialogue = Default::default();
+                self.mix_report = None;
+                self.output = Default::default();
                 self.paused = false;
                 self.assets = Default::default();
                 self.voice = Voice {
@@ -346,6 +352,10 @@ impl Editor {
                                 }
                             }
                         }
+                        Msg::Measured(report) => {
+                            self.mix_report = Some(report);
+                            self.status = "Audio report ready in Export".into();
+                        }
                         Msg::Done(s) => {
                             self.dialogue.invalidate();
                             self.status = s;
@@ -385,14 +395,15 @@ impl Editor {
                 "{k} {}",
                 self.p.asset(id).map(|m| m.name.as_str()).unwrap_or("")
             ),
-            Task::Export(_, _) => "Export".into(),
+            Task::Measure(..) => "Measuring audio".into(),
+            Task::Export(..) => "Export".into(),
         };
         let (tx, rx) = mpsc::channel();
         let cancel = Cancel::default();
         self.job = Some(Job {
             rx,
             cancel: cancel.clone(),
-            background: matches!(&task, Task::Process(_, _)),
+            background: matches!(&task, Task::Process(_, _) | Task::Measure(..)),
             name,
             start: Instant::now(),
             progress: 0.,
@@ -458,7 +469,22 @@ impl Editor {
                         }
                         Ok(Msg::Done(format!("{k} ready   /   {}", m.name)))
                     }
-                    Task::Export(o, path) => {
+                    Task::Measure(o, revision) => {
+                        ensure!(
+                            revision == p.revision,
+                            "Project changed. Measure the current revision again."
+                        );
+                        let result =
+                            adovinci::measure::measure(&s, &p, o, &json!({}), &cancel, |v| {
+                                cancel.set_progress(v)
+                            })?;
+                        Ok(Msg::Measured(result))
+                    }
+                    Task::Export(o, path, revision) => {
+                        ensure!(
+                            revision == p.revision,
+                            "Project changed before export started. Review and export the current revision."
+                        );
                         export(&s, &p, o, &path, &cancel, |v| {
                             let _ = tx.send(Msg::Progress(v));
                         })?;

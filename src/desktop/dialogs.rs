@@ -347,12 +347,19 @@ impl Editor {
                         ui.add(DragValue::new(&mut o.start).prefix("From "));
                         ui.add(DragValue::new(&mut o.end).prefix("To "));
                     });
+                    if self.format != "png" {
+                        self.mix_ui(ui);
+                    }
                     if ui.button("Choose destination and export").clicked() {
                         if let Some(path) = FileDialog::new()
                             .set_file_name(format!("{}.{}", self.p.title, self.format))
                             .save_file()
                         {
-                            self.jobs.push_front(Task::Export(o.clone(), path));
+                            self.jobs.push_front(Task::Export(
+                                self.output.clone(),
+                                path,
+                                self.p.revision,
+                            ));
                             self.player.stop();
                             self.dialog.clear()
                         }
@@ -652,3 +659,65 @@ fn meter(ui: &mut Ui, peak: f32) {
     }
 }
 use eframe::egui::Key;
+
+impl Editor {
+    fn mix_ui(&mut self, ui: &mut Ui) {
+        let o = &self.output;
+        ui.separator();
+        let queued = self.jobs.iter().any(|j| matches!(j, Task::Measure(..)))
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|j| j.name == "Measuring audio");
+        if ui
+            .add_enabled(!queued, Button::new("Measure audio range"))
+            .on_hover_text("Check the stereo mix before encoding, including every audible track.")
+            .clicked()
+        {
+            self.mix_report = None;
+            self.player.stop();
+            self.jobs
+                .push_front(Task::Measure(o.clone(), self.p.revision));
+        }
+        if let Some(report) = &self.mix_report {
+            let audio = &report["audio"];
+            if report["revision"] != self.p.revision
+                || report["start"] != o.start
+                || report["end"] != (if o.end == 0 { self.p.end() } else { o.end })
+                || report["preview"] != o.preview
+                || audio["sample_rate"] != o.rate
+            {
+                ui.weak("Range, settings or edits changed. Measure again.");
+            } else {
+                for side in ["left", "right"] {
+                    let channel = &audio[side];
+                    if let (Some(peak), Some(rms)) =
+                        (channel["peak_dbfs"].as_f64(), channel["rms_dbfs"].as_f64())
+                    {
+                        ui.label(format!(
+                            "{side}    Peak {peak:.1} dBFS    RMS {rms:.1} dBFS"
+                        ));
+                        if let Some(f) = channel["first_full_scale_frame"].as_i64() {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    CORAL,
+                                    format!(
+                                        "{} samples at or above full scale",
+                                        channel["full_scale_samples"]
+                                    ),
+                                );
+                                if ui.link(tc(f, self.p.settings.fps)).clicked() {
+                                    self.player.source = None;
+                                    self.player.seek(f)
+                                }
+                            });
+                        }
+                    } else {
+                        ui.label(format!("{side}    Silent"));
+                    }
+                }
+            }
+        }
+        ui.separator();
+    }
+}

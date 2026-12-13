@@ -45,7 +45,7 @@ impl Session {
             ensure!(
                 matches!(
                     action,
-                    "render" | "proxy" | "transcribe" | "analyze" | "travel" | "return"
+                    "render" | "measure" | "proxy" | "transcribe" | "analyze" | "travel" | "return"
                 ),
                 "unsupported background request"
             );

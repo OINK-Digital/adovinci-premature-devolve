@@ -1,6 +1,7 @@
 pub mod api;
 pub mod broll;
 pub mod cache;
+pub mod measure;
 pub mod media;
 pub mod model;
 pub mod render;

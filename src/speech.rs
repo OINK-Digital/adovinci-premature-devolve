@@ -145,6 +145,8 @@ pub fn transcribe(s: &Store, m: &Media, cancel: &Cancel, force: bool) -> Result<
                 "-map",
                 "0:a:0",
                 "-vn",
+                "-af",
+                "aresample=16000:async=1:first_pts=0",
                 "-ar",
                 "16000",
                 "-ac",

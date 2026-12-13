@@ -262,6 +262,13 @@ fn effects(
     }
     Ok(filters)
 }
+/// Rounding endpoints once makes every partition of a timeline add up to the
+/// same sample count, including a seek into a fractional-rate sequence.
+pub fn sample_span(start: i64, end: i64, fps: f64, rate: f64) -> i64 {
+    let at = |frame: i64| (frame as f64 * rate / fps).round() as i64;
+    at(end) - at(start)
+}
+
 fn graph(
     s: &Store,
     p: &Project,
@@ -269,20 +276,27 @@ fn graph(
     dir: &Path,
     c: &mut Command,
     mode: &str,
+    origin: i64,
 ) -> Result<()> {
     let fps = p.settings.fps;
     let (w, h) = (o.width, o.height);
-    let duration = (o.end - o.start) as f64 / fps;
+
     let video = mode != "wav";
-    let audio = mode != "png";
+    let audio = !matches!(mode, "png" | "video");
+    let span = |a, b| sample_span(a, b, fps, o.rate as f64);
+    let samples = span(o.start, o.end);
     let mut lines = vec![];
     if video {
         lines.push(format!(
-            "color=black:s={w}x{h}:r={fps}:d={duration},format=rgba[v0]"
+            "color=black:s={w}x{h}:r={fps},trim=end_frame={},format=rgba[v0]",
+            o.end - o.start
         ))
     }
     if audio {
-        lines.push(format!("anullsrc=r={}:cl=stereo:d={duration}[a0]", o.rate))
+        lines.push(format!(
+            "anullsrc=r={}:cl=stereo,atrim=end_sample={samples}[a0]",
+            o.rate
+        ))
     }
     let mut top = 0;
     let mut input = 0;
@@ -316,15 +330,38 @@ fn graph(
                 if sound && x.speed == 0. {
                     continue;
                 }
+                let length = span(start, stop);
+                let speed = x.speed.abs();
+                // Follow the same source sample grid at every seek. Give atempo
+                // lookahead at internal cuts without reading past the placement.
+                let preserve_pitch = param("preserve_pitch", 0.) >= 0.5;
+                let tail = if speed == 1. || !preserve_pitch {
+                    0
+                } else {
+                    span(stop, x.end()).min(o.rate as i64 / 4)
+                };
+                let source_samples = (((length + tail) as f64 * speed).round() as i64).max(1);
+                let seek = if sound {
+                    let advance = if x.speed < 0. {
+                        span(stop, x.end()) - tail
+                    } else {
+                        span(x.start, start)
+                    };
+                    x.source + (advance as f64 * speed).round() / o.rate as f64
+                } else {
+                    clip.source
+                };
                 if m.still {
                     c.args(["-loop", "1", "-framerate", &fps.to_string()]);
                 } else {
                     if o.hw_decode && !sound {
                         c.args(["-hwaccel", "auto"]);
                     }
-                    c.args(["-ss", &clip.source.to_string()]);
+                    c.args(["-ss", &seek.to_string()]);
                 }
-                let take = if m.still {
+                let take = if sound {
+                    source_samples as f64 / o.rate as f64 + 0.05
+                } else if m.still {
                     d
                 } else if x.speed == 0. {
                     0.5
@@ -336,23 +373,30 @@ fn graph(
                 input += 1;
                 if sound {
                     f = format!(
-                        "[{idx}:a:0]aresample={},aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS",
+                        "[{idx}:a:0]aresample={}:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=end_sample={source_samples},asetpts=N/SR/TB",
                         o.rate
                     );
                     if x.speed < 0. {
                         f += ",areverse"
                     }
-                    let mut speed = x.speed.abs();
-                    while speed < 0.5 {
-                        f += ",atempo=0.5";
-                        speed *= 2.
-                    }
-                    while speed > 2. {
-                        f += ",atempo=2";
-                        speed /= 2.
-                    }
-                    if speed != 1. {
-                        f += &format!(",atempo={speed}")
+                    if speed != 1. && !preserve_pitch {
+                        // Varispeed keeps transients at their source positions. WSOLA
+                        // can move attacks while matching waveforms, especially in silence.
+                        let shifted = (speed * o.rate as f64).round().max(1.) as u32;
+                        f += &format!(",asetrate={shifted},aresample={},asetpts=N/SR/TB", o.rate);
+                    } else if speed != 1. {
+                        let mut speed = x.speed.abs();
+                        while speed < 0.5 {
+                            f += ",atempo=0.5";
+                            speed *= 2.
+                        }
+                        while speed > 2. {
+                            f += ",atempo=2";
+                            speed /= 2.
+                        }
+                        if speed != 1. {
+                            f += &format!(",atempo={speed}")
+                        }
                     }
                     if x.keys.contains_key("pan") {
                         let pan = exp("pan", 0.);
@@ -421,8 +465,8 @@ fn graph(
                         )
                     }
                     f += &format!(
-                        ",atrim=duration={d},adelay={}S:all=1[a{idx}x]",
-                        (delay * o.rate as f64).round() as u64
+                        ",atrim=end_sample={length},asetpts=N/SR/TB,adelay={}S:all=1[a{idx}x]",
+                        span(o.start, start)
                     );
                     lines.push(f);
                     if x.effects.iter().any(|e| e.kind == "duck" && !e.off) {
@@ -694,7 +738,10 @@ fn graph(
         }
     }
     if video {
-        lines.push(format!("[v{top}]fps={},setsar=1[v]", o.fps))
+        let before = sample_span(0, o.start - origin, fps, o.fps);
+        let frames = sample_span(0, o.end - origin, fps, o.fps) - before;
+        let shift = (o.start - origin) as f64 / fps - before as f64 / o.fps;
+        lines.push(format!("[v{top}]settb=AVTB,setpts=PTS+({shift})/TB,fps={}:start_time=0,tpad=stop=1:stop_mode=clone,trim=end_frame={},setsar=1[v]",o.fps,frames.max(1)))
     }
     if audio {
         lines.push(format!(
@@ -703,10 +750,13 @@ fn graph(
             aud.len()
         ));
         if duck.is_empty() {
-            lines.push("[main]anull[a]".into())
+            lines.push("[main]anull[mix]".into())
         } else {
-            lines.push(format!("{}amix=inputs={}:normalize=0[music];[main]asplit[voice][key];[music][key]sidechaincompress=threshold=0.025:ratio=8:release=450[bed];[voice][bed]amix=inputs=2:normalize=0:duration=first[a]",duck.concat(),duck.len()))
+            lines.push(format!("{}amix=inputs={}:normalize=0[music];[main]asplit[voice][key];[music][key]sidechaincompress=threshold=0.025:ratio=8:release=450[bed];[voice][bed]amix=inputs=2:normalize=0:duration=first[mix]",duck.concat(),duck.len()))
         }
+        lines.push(format!(
+            "[mix]apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB[a]"
+        ));
     }
     fs::write(dir.join("graph.txt"), lines.join(";\n"))?;
     c.args(["-filter_complex_script", "graph.txt"]);
@@ -766,33 +816,7 @@ pub fn normalize(p: &Project, mut o: Output) -> Result<Output> {
     );
     Ok(o)
 }
-pub fn export(
-    s: &Store,
-    p: &Project,
-    o: Output,
-    path: &Path,
-    cancel: &Cancel,
-    mut progress: impl FnMut(f64),
-) -> Result<()> {
-    let path = std::path::absolute(path)?;
-    ensure!(!path.exists(), "output exists, choose a new name");
-    let mode = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .context("output extension")?;
-    ensure!(
-        matches!(mode, "mp4" | "mov" | "wav" | "png"),
-        "choose mp4, mov, png or wav"
-    );
-    let mut o = normalize(p, o)?;
-    ensure!(
-        mode != "mp4" || o.codec != "prores_ks",
-        "ProRes requires MOV"
-    );
-    if mode == "png" {
-        o.end = o.start + 1;
-        o.fps = p.settings.fps
-    }
+pub(crate) fn preflight(s: &Store, p: &Project, o: &Output, mode: &str) -> Result<()> {
     let mut missing = vec![];
     let mut inspected = std::collections::HashSet::new();
     for x in &p.clips {
@@ -830,102 +854,204 @@ pub fn export(
         }
     }
     ensure!(missing.is_empty(), "{}", missing.join(", "));
+    Ok(())
+}
+
+pub(crate) fn next_boundary(p: &Project, o: &Output, a: i64, sound: bool) -> i64 {
+    let relevant = |x: &Clip| {
+        !x.disabled
+            && p.track(&x.track)
+                .is_ok_and(|t| (t.kind == "audio") == sound)
+    };
+
+    let mut b = (a + (p.settings.fps * 30.).round() as i64).min(o.end);
+    let mut starts: Vec<_> = p
+        .clips
+        .iter()
+        .filter(|x| relevant(x) && x.start > a && x.start < b)
+        .map(|x| x.start)
+        .collect();
+    starts.sort();
+    if starts.len() > 24 {
+        b = starts[24]
+    }
+    // Reverse buffers decoded frames. Bound memory per source instead of retaining 30 seconds of 8K.
+    for clip in &p.clips {
+        if sound || clip.speed >= 0. || !relevant(clip) || clip.start >= b || clip.end() <= a {
+            continue;
+        }
+        if let Ok(m) = p.asset(&clip.media) {
+            let frame_bytes = (m.width as f64 * m.height as f64 * 3.).max(1.);
+            let frames = (256_000_000.0 / frame_bytes * p.settings.fps
+                / m.fps.max(1.)
+                / clip.speed.abs()) as i64;
+            b = b.min(a + frames.max(1));
+        }
+    }
+
+    b
+}
+
+pub(crate) fn mix_samples(s: &Store, p: &Project, o: &Output, cancel: &Cancel) -> Result<Vec<u8>> {
+    let tmp = tempfile::tempdir()?;
+    let mut c = ff();
+    c.current_dir(tmp.path())
+        .args(["-filter_complex_threads", "2"]);
+    graph(s, p, o, tmp.path(), &mut c, "wav", o.start)?;
+    run(c.args(["-ac", "2", "-f", "f32le", "mix.raw"]), cancel)?;
+    let raw = fs::read(tmp.path().join("mix.raw"))?;
+    ensure!(
+        raw.len() as i64 == 8 * sample_span(o.start, o.end, p.settings.fps, o.rate as f64),
+        "incomplete audio mix"
+    );
+    Ok(raw)
+}
+
+pub fn export(
+    s: &Store,
+    p: &Project,
+    o: Output,
+    path: &Path,
+    cancel: &Cancel,
+    mut progress: impl FnMut(f64),
+) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    ensure!(!path.exists(), "output exists, choose a new name");
+    let mode = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .context("output extension")?;
+    ensure!(
+        matches!(mode, "mp4" | "mov" | "wav" | "png"),
+        "choose mp4, mov, png or wav"
+    );
+    let mut o = normalize(p, o)?;
+    ensure!(
+        mode != "mp4" || o.codec != "prores_ks",
+        "ProRes requires MOV"
+    );
+    if mode == "png" {
+        o.end = o.start + 1;
+        o.fps = p.settings.fps
+    }
+    preflight(s, p, &o, mode)?;
     let tmp = tempfile::tempdir_in(path.parent().unwrap())?;
     let dir = tmp.path();
-    let mut files = vec![];
-    let mut a = o.start;
-    while a < o.end {
-        let mut b = (a + (p.settings.fps * 30.).round() as i64).min(o.end);
-        let mut starts: Vec<_> = p
-            .clips
-            .iter()
-            .filter(|x| x.start > a && x.start < b)
-            .map(|x| x.start)
-            .collect();
-        starts.sort();
-        if starts.len() > 24 {
-            b = starts[24]
-        }
-        // Reverse buffers decoded frames. Bound memory per source instead of retaining 30 seconds of 8K.
-        for clip in &p.clips {
-            if clip.speed >= 0. || clip.disabled || clip.start >= b || clip.end() <= a {
+    // Mix independently so picture edits and short reverse-video blocks never
+    // restart the audio filters. Only the final mux encodes the PCM mix as AAC.
+    let passes: &[&str] = match mode {
+        "png" => &["png"],
+        "wav" => &["wav"],
+        _ => &["wav", "video"],
+    };
+    let audio_weight = if mode == "wav" { 0.95 } else { 0.15 };
+    for &pass in passes {
+        let mut files = vec![];
+        let sound = pass == "wav";
+        let mut a = o.start;
+        while a < o.end {
+            let b = next_boundary(p, &o, a, sound);
+            let ticks = |end| sample_span(0, end - o.start, p.settings.fps, o.fps);
+            let count = ticks(b) - ticks(a);
+            if pass == "video" && count == 0 && (ticks(o.end) > 0 || a != o.start) {
+                a = b;
                 continue;
             }
-            if let Ok(m) = p.asset(&clip.media) {
-                let frame_bytes = (m.width as f64 * m.height as f64 * 3.).max(1.);
-                let frames = (256_000_000.0 / frame_bytes * p.settings.fps
-                    / m.fps.max(1.)
-                    / clip.speed.abs()) as i64;
-                b = b.min(a + frames.max(1));
-            }
-        }
-        let chunk = Output {
-            start: a,
-            end: b,
-            ..o.clone()
-        };
-        let mut c = ff();
-        c.current_dir(dir).args(["-filter_complex_threads", "2"]);
-        graph(s, p, &chunk, dir, &mut c, mode)?;
-        let name = format!(
-            "chunk{}.{}",
-            files.len(),
-            if mode == "png" { "png" } else { "mkv" }
-        );
-        match mode {
-            "png" => {
-                c.args(["-frames:v", "1", "-update", "1"]);
-            }
-            "wav" => {
-                c.args(["-c:a", "pcm_s24le"]);
-            }
-            _ => {
-                c.args([
-                    "-c:v",
-                    &o.codec,
-                    "-pix_fmt",
-                    if o.codec == "prores_ks" {
-                        "yuv422p10le"
-                    } else {
-                        "yuv420p"
-                    },
-                ]);
-                if o.codec.starts_with("lib") {
-                    c.args(["-preset", if o.preview { "ultrafast" } else { "medium" }]);
-                    if o.mbps == 0 {
-                        c.args(["-crf", &o.crf.to_string()]);
+            let chunk = Output {
+                start: a,
+                end: b,
+                ..o.clone()
+            };
+            let mut c = ff();
+            c.current_dir(dir).args(["-filter_complex_threads", "2"]);
+            graph(s, p, &chunk, dir, &mut c, pass, o.start)?;
+            let name = format!(
+                "chunk{}.{}",
+                files.len(),
+                if sound {
+                    "wav"
+                } else if pass == "png" {
+                    "png"
+                } else {
+                    "mov"
+                }
+            );
+            match pass {
+                "png" => {
+                    c.args(["-frames:v", "1", "-update", "1"]);
+                }
+                "wav" => {
+                    c.args(["-c:a", "pcm_s24le"]);
+                }
+                _ => {
+                    c.args([
+                        "-c:v",
+                        &o.codec,
+                        "-pix_fmt",
+                        if o.codec == "prores_ks" {
+                            "yuv422p10le"
+                        } else {
+                            "yuv420p"
+                        },
+                    ]);
+                    if o.codec.starts_with("lib") {
+                        c.args(["-preset", if o.preview { "ultrafast" } else { "medium" }]);
+                        if o.mbps == 0 {
+                            c.args(["-crf", &o.crf.to_string()]);
+                        }
+                    }
+                    if o.mbps > 0 || !o.codec.starts_with("lib") && o.codec != "prores_ks" {
+                        c.args([
+                            "-b:v",
+                            &format!("{}M", if o.mbps > 0 { o.mbps } else { 20 }),
+                        ]);
                     }
                 }
-                if o.mbps > 0 || !o.codec.starts_with("lib") && o.codec != "prores_ks" {
-                    c.args([
-                        "-b:v",
-                        &format!("{}M", if o.mbps > 0 { o.mbps } else { 20 }),
-                    ]);
-                }
-                c.args(["-c:a", "pcm_s24le"]);
             }
+            c.arg(&name);
+            run(&mut c, cancel)?;
+            if sound {
+                files.push(format!("file '{name}'"));
+            } else {
+                files.push(format!(
+                    "file '{name}'\nduration {:.9}",
+                    count.max(1) as f64 / o.fps
+                ));
+            }
+            a = b;
+            let completion = (a - o.start) as f64 / (o.end - o.start) as f64;
+            progress(if sound {
+                completion * audio_weight
+            } else if pass == "png" {
+                0.95
+            } else {
+                audio_weight + completion * (0.95 - audio_weight)
+            });
         }
-        c.arg(&name);
-        run(&mut c, cancel)?;
-        files.push(format!(
-            "file '{name}'\nduration {:.9}",
-            (b - a) as f64 / p.settings.fps
-        ));
-        a = b;
-        progress((a - o.start) as f64 / (o.end - o.start) as f64 * 0.95)
+        fs::write(dir.join(format!("{pass}.txt")), files.join("\n"))?;
     }
     let dest = if mode == "png" {
         dir.join("chunk0.png")
     } else {
-        fs::write(dir.join("list.txt"), files.join("\n"))?;
         let dest = dir.join(format!("result.{mode}"));
         let mut c = ff();
-        c.current_dir(dir)
-            .args(["-f", "concat", "-i", "list.txt", "-c:v", "copy"]);
+        c.current_dir(dir);
+        if mode != "wav" {
+            c.args(["-f", "concat", "-i", "video.txt"]);
+        }
+        c.args(["-f", "concat", "-i", "wav.txt"]);
         if mode == "wav" {
-            c.args(["-c:a", "copy"]);
+            c.args(["-c:a", "copy", "-rf64", "auto"]);
         } else {
             c.args([
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+                "-map",
+                "1:a:0",
+                "-af",
+                "asetpts=N/SR/TB",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -1000,7 +1126,15 @@ pub fn frames(
     let dir = tmp.path();
     let mut c = ff();
     c.current_dir(dir).args(["-filter_complex_threads", "2"]);
-    graph(s, p, &o, dir, &mut c, if audio { "both" } else { "png" })?;
+    graph(
+        s,
+        p,
+        &o,
+        dir,
+        &mut c,
+        if audio { "both" } else { "png" },
+        start,
+    )?;
     if audio {
         c.args([
             "-map", "[v]", "-pix_fmt", "rgb24", "-f", "rawvideo", "v.raw", "-map", "[a]", "-ac",
@@ -1094,7 +1228,7 @@ mod animation_tests {
         };
         c.current_dir(dir.path())
             .args(["-loglevel", "verbose", "-filter_complex_threads", "1"]);
-        graph(&s, &p, &o, dir.path(), &mut c, "mp4")?;
+        graph(&s, &p, &o, dir.path(), &mut c, "mp4", o.start)?;
         let graph = fs::read_to_string(dir.path().join("graph.txt"))?;
         assert!(graph.contains("perspective=x0=") && graph.contains("in*1+(6)"));
         let yaw = fs::read_to_string(dir.path().join("v360@cam1_flat.cmd"))?;

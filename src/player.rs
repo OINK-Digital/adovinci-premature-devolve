@@ -247,8 +247,12 @@ impl Player {
                             if let Some(speaker) = &self.speaker {
                                 let mut state = speaker.queue.lock().unwrap();
                                 state.paused = self.preroll;
-                                let len = (data.count as f64 * 48000. / fps / self.rate.abs())
-                                    .round() as usize;
+                                let len = sample_span(
+                                    data.first,
+                                    data.first + data.count as i64,
+                                    fps,
+                                    48000. / self.rate.abs(),
+                                ) as usize;
                                 for i in 0..len {
                                     let j = (i as f64 * self.rate.abs()) as usize;
                                     let j = if self.rate < 0. {
@@ -308,6 +312,12 @@ impl Player {
         }
         while let Some(data) = self.queue.front() {
             let i = self.frame - data.first;
+            // A sample boundary can round to just before the new
+            // frame. Keep future blocks until the clock reaches them.
+            if self.playing && (self.rate > 0. && i < 0 || self.rate < 0. && i >= data.count as i64)
+            {
+                break;
+            }
             if i < 0 || i >= data.count as i64 {
                 self.queue.pop_front();
                 continue;

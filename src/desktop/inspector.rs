@@ -197,7 +197,18 @@ impl Editor {
                 });
         };
         if audio {
-            group(ui, "Audio", &[("gain", 0.), ("pan", 0.)])
+            group(ui, "Audio", &[("gain", 0.), ("pan", 0.)]);
+            let mut preserve = c.params.get("preserve_pitch").copied().unwrap_or(0.) >= 0.5;
+            if ui
+                .checkbox(&mut preserve, "Preserve pitch at changed speed")
+                .on_hover_text(
+                    "Time stretching can shift short sounds. Leave off for precise timing.",
+                )
+                .changed()
+            {
+                c.params
+                    .insert("preserve_pitch".into(), if preserve { 1. } else { 0. });
+            }
         } else {
             if self.p.asset(&c.media).is_ok_and(|m| m.spherical) {
                 group(

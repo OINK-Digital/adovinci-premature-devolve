@@ -93,7 +93,18 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
         let mut child = ff()
             .arg("-i")
             .arg(path)
-            .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
+            .args([
+                "-vn",
+                "-af",
+                "aresample=8000:async=1:first_pts=0",
+                "-ac",
+                "1",
+                "-ar",
+                "8000",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ])
             .stdout(Stdio::piped())
             .spawn()?;
         let mut reader = child.stdout.take().unwrap();
@@ -664,6 +675,9 @@ pub fn prepare(
         "-b:a",
         "160k",
     ]);
+    if m.audio {
+        c.args(["-af", "aresample=async=1:first_pts=0"]);
+    }
     encode_proxy(&mut c, &output, m.duration, cancel)?;
     let info = inspect(s, &output)?;
     ensure!(
@@ -746,6 +760,9 @@ pub fn draft_sphere(s: &Store, m: &Media, settings: &Settings, cancel: &Cancel) 
         "-c:a",
         "aac",
     ]);
+    if m.audio {
+        cmd.args(["-af", "aresample=async=1:first_pts=0"]);
+    }
     encode_proxy(&mut cmd, &dest, m.duration, cancel)?;
     let out = inspect(s, &dest)?;
     ensure!(

@@ -233,10 +233,9 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
                 json!({"revision":q.revision,"clips":q.clips.len(),"end":q.end(),"applied":action!="validate"}),
             )
         }
-        "render" => {
+        "render" | "measure" => {
             let o: Output =
                 serde_json::from_value(req.get("options").cloned().unwrap_or(json!({})))?;
-            let path = path()?;
             let mut q = if !id.is_empty() {
                 source(&p, p.asset(id)?)?
             } else {
@@ -248,6 +247,11 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
                     c.params = serde_json::from_value(view.clone())?
                 }
             }
+            if action == "measure" {
+                q.revision = p.revision;
+                return crate::measure::measure(s, &q, o, req, cancel, progress);
+            }
+            let path = path()?;
             export(s, &q, o, &path, cancel, progress)?;
             Ok(json!({"revision":p.revision,"path":path}))
         }

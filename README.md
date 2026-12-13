@@ -15,6 +15,14 @@ Launch **dist/AdoVinci/adovinci.exe** on this PC. A console accompanies the desk
 7. Voiceover lets you monitor a microphone and choose an audio track, countdown and latency. Stop and insert creates an independent WAV. Replace covers the recorded section while retaining older takes.
 8. Export to a new name. Use H.264 or HEVC for MP4, ProRes for MOV, WAV for sound or PNG for one frame. Zero dimensions and FPS inherit project settings. Use libx264 if hardware encoding fails. Final export ignores proxies unless preview use is explicitly selected.
 
+### Check sound before export
+
+In **Export**, choose the entire sequence or set an in/out range. **Measure audio range** checks the stereo mix before encoding. Review each channel’s peak and RMS. Select the timecode to jump to the first sample at or above full scale. Lower clip or track gain as needed and measure again. A report becomes stale if the project revision, range, sample rate or proxy setting changes.
+
+Audio follows clip speed and direction. By default changing speed changes pitch too, including for retimed clips from earlier builds. Select the audio clip and enable **Preserve pitch at changed speed** to stretch speech or music instead. Stretching may move short sounds by tens of milliseconds. Leave it off for tight sync.
+
+Exports mix audio into temporary 24-bit stereo WAV files independently of video processing. Allow roughly 1.04 GB per hour of 48 kHz audio in addition to the video intermediates and final output. Projects with existing proxies, analysis or transcripts made before the audio timing update may need those regenerated if their camera streams start at different times.
+
 | Keys | Action |
 | --- | --- |
 | Space, J / K / L | Play or pause, shuttle back / stop / forward |

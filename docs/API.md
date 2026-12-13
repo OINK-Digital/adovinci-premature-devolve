@@ -39,12 +39,24 @@ Every edit to an existing project requires the current revision. Recovery create
 | match_grade | id and optional reference media ID. Requires existing analysis. Returns a suggested editable grade from representative RGB means. Omitting reference targets neutral mid-grey. Inspect before applying. |
 | validate, apply | revision and ordered ops array. Both check locks, references, timing and key order. |
 | render | path and options. Supply a media id for a source segment instead of a timeline render. Optional view contains camera parameters for that source. |
+| measure | Optional media id, view and options as for render. Returns pre-encode stereo levels and optional frame statistics. |
 
-For render, analyze, transcribe, proxy, travel or return add `"background":true`. Keep the same process alive. Poll with `{"action":"job","job":"ID"}` or send `{"action":"cancel","job":"ID"}`. Use pause and resume with the same job field. A proxy job blocks its output reader when paused, and reports fractional progress while encoding. Other tasks pause at processing boundaries. Up to two concurrent jobs. Closing stdin resumes paused jobs and waits for outstanding jobs. A background proxy commit can conflict if the timeline changes. Query info and resubmit from the latest revision. Jobs and their IDs are process-local.
+For render, measure, analyze, transcribe, proxy, travel or return add `"background":true`. Keep the same process alive. Poll with `{"action":"job","job":"ID"}` or send `{"action":"cancel","job":"ID"}`. Use pause and resume with the same job field. A proxy job blocks its output reader when paused, and reports fractional progress while encoding. Other tasks pause at processing boundaries. Up to two concurrent jobs. Closing stdin resumes paused jobs and waits for outstanding jobs. A background proxy commit can conflict if the timeline changes. Query info and resubmit from the latest revision. Jobs and their IDs are process-local.
+
+## Review a range
+
+```jsonl
+{"action":"measure","options":{"start":120,"end":420,"rate":48000},"frames":[120,230,419],"sample_width":640}
+{"action":"measure","id":"bike","audio":false,"frames":[90],"options":{"preview":true},"view":{"yaw":25,"fov":85}}
+```
+
+The default measures the entire stereo mix. Supply `options.start` and `options.end` in project frames to narrow it. With a media ID the range is relative to the source at project FPS. The peak and RMS values are sample levels in dBFS before integer conversion or AAC encoding. Silence yields null levels. Each channel reports its peak frame, count of samples reaching or exceeding full scale and the first affected frame. These measurements do not estimate intersample peaks or integrated loudness.
+
+Supply up to 64 explicit frame numbers inside the range for picture statistics. `sample_width` defaults to 320 and accepts even values from 16 to 1280. The aspect ratio follows the project. Results include the actual sample size, mean RGB, mean luma and luma percentiles on an 8-bit scale. Near-black and near-white are fractions with weighted luma at most 5 or at least 250. Interpret them as estimates from the selected frames. Set `audio` to false for picture statistics only. Setting `options.preview` allows proxy sources. The request creates no project revision or persistent export.
 
 ## Edit operations
 
-Times are integer project frames with exclusive ends. A clip's source is the lowest source time in seconds, even in reverse. Speed is a multiplier, negative for reverse and zero for freeze. Track order is bottom to top. A params, keys, effects or other nested field supplied in a patch replaces that whole field. Retrieve the current value before modifying it.
+Times are integer project frames with exclusive ends. A clip's source is the lowest source time in seconds, even in reverse. Speed is a multiplier, negative for reverse and zero for freeze. Audio defaults to varispeed. Set the audio clip’s `params.preserve_pitch` to 1 to use FFmpeg tempo stretching. Timing of short sounds can shift in that mode. Track order is bottom to top. A params, keys, effects or other nested field supplied in a patch replaces that whole field. Retrieve the current value before modifying it.
 
 * title, settings, offsets, range, markers and presets use value. Settings accepts a partial object. Set fps before clips exist. Range is [start,end] or null. Offsets is a map of camera or session names to seconds. A marker operation adds a single {frame,label} object.
 * add_track accepts value with id, name and kind of video, audio, title or adjustment. track patches by id, including locked, hidden, mute, solo, gain, pan and height. order takes an array of every track ID. remove_track requires an empty unlocked track.
