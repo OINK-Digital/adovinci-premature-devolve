@@ -81,3 +81,28 @@ Use new filenames. MP4/MOV, WAV and PNG select movie, audio and frame modes. Opt
 {"action":"render","options":{"start":60,"end":180,"preview":true},"path":"dialogue.wav"}
 {"action":"render","background":true,"options":{"codec":"libx265","crf":18,"width":3840,"height":2160},"path":"trip.mp4"}
 ```
+
+## Dialogue and cutaways
+
+Substitute actual media IDs, track IDs and revision. Run transcription for selected sources and wait for any background jobs to finish.
+
+```jsonl
+{"action":"transcribe","id":"voice","summary":true,"background":true}
+{"action":"dialogue","scope":"source","query":"river","offset":0,"limit":20}
+{"action":"dialogue","track":"A1","query":"river","caption_track":"T1","start":0,"end":14400,"gap_frames":90}
+{"action":"candidates","query":"river crossing","exclude":"voice","len":82}
+```
+
+* Transcription reuses a matching source cache. Set `force` to true after changing models. A summary returns just the media ID and cue count.
+* Dialogue uses a case-insensitive substring match per segment. Source results use milliseconds. Timeline results include placement IDs and frame ranges with an exclusive end, adjusted for source trims and playback rate. The default scope is timeline. Filter by media with `id`. Pages default to 40 lines and allow up to 500.
+* Timeline search respects mute and solo. Gaps describe intervals without transcript coverage within the selected scope across **all** lines, independent of text filtering and pagination. These are possible narration slots, not measured silence. Missing, invalid and reversed material is reported and blocks gap suggestions. Trimmed lines retain full source text and carry `partial:true`.
+* With a title track, dialogue proposes validated `ops` for complete matches on this page. The proposal fails if titles overlap on that track. Review for transcription errors. Send selected operations to apply with the returned revision. No titles are committed by search.
+* Candidates require enough unused source time for the requested frame count at normal speed. The default is three seconds. Search matches any whitespace-separated term against names, camera, session, bin, tags and transcript text. Empty queries browse footage. Results favour multiple hits, favourites and indexed recordings. Analysis adds estimated shot boundaries and motion values. Unindexed sources may contain internal cuts. Offset and limit default to 0 and 12, with a maximum page size of 200. Rejected and unavailable assets are omitted.
+
+Use the selected source offset in seconds and timeline start and length in frames. Validate before applying. Omit `ambient` for a silent shot. This example adds linked location audio at −18 dB.
+
+```json
+{"action":"validate","revision":3,"ops":[{"op":"broll","over":"V1","value":{"id":"riverView","track":"V2","media":"bike","source":7.0,"start":115,"len":82},"ambient":{"id":"riverSound","track":"A2","gain":-18}}]}
+```
+
+The optional `over` checks video track order. Existing audio remains in place and ambient audio mixes with it. The overlay rejects video overlap on the destination track unless `allow_overlap` is true. Both candidates and broll accept `allow_repeat` to permit reuse of source ranges.

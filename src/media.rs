@@ -4,13 +4,15 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
     let index = dir.join("index.json");
     let path = s.locate(m, true)?;
     let hash = fingerprint(&path)?;
-    if let Ok(bytes) = fs::read(&index) {
-        let v: Value = serde_json::from_slice(&bytes)?;
-        if v["fingerprint"] == hash {
-            return Ok(v);
-        }
+    if let Ok(bytes) = fs::read(&index)
+        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+        && v["fingerprint"] == hash
+        && v["original"] == m.fingerprint
+    {
+        return Ok(v);
     }
-    let mut result = json!({"fingerprint":hash,"source":m.id,"inferred":{}});
+    let mut result =
+        json!({"fingerprint":hash,"original":m.fingerprint,"source":m.id,"inferred":{}});
     if m.width > 0 {
         let mut c = ff();
         c.arg("-ss")
@@ -155,43 +157,7 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
     Ok(result)
 }
 pub fn transcript(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
-    let dir = cache(s, m);
-    fs::create_dir_all(&dir)?;
-    let source = s.locate(m, true)?;
-    let hash = fingerprint(&source)?;
-    let dest = dir.join("transcript.json");
-    if let Ok(data) = fs::read(&dest) {
-        let v: Value = serde_json::from_slice(&data)?;
-        if v["fingerprint"] == hash {
-            return Ok(v);
-        }
-    }
-    let model =
-        std::env::var("WHISPER_MODEL").context("set WHISPER_MODEL to a local whisper.cpp model")?;
-    let tmp = tempfile::tempdir_in(dir)?;
-    let wav = tmp.path().join("speech.wav");
-    run(
-        ff().arg("-i")
-            .arg(source)
-            .args(["-vn", "-ar", "16000", "-ac", "1"])
-            .arg(&wav),
-        cancel,
-    )?;
-    run(
-        command("whisper-cli")
-            .arg("-m")
-            .arg(model)
-            .arg("-f")
-            .arg(&wav)
-            .arg("-oj")
-            .arg("-of")
-            .arg(tmp.path().join("words")),
-        cancel,
-    )?;
-    let mut v: Value = serde_json::from_slice(&fs::read(tmp.path().join("words.json"))?)?;
-    v["fingerprint"] = json!(hash);
-    write(&dest, &serde_json::to_vec(&v)?, true)?;
-    Ok(v)
+    crate::speech::transcribe(s, m, cancel, false)
 }
 
 use crate::{model::*, store::*};
@@ -228,6 +194,10 @@ impl Control {
     }
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+    pub fn set_progress(&self, fraction: f64) {
+        self.permille
+            .store((fraction * 1000.).clamp(0., 999.) as u32, Ordering::Relaxed);
     }
     pub fn progress(&self) -> f64 {
         self.permille.load(Ordering::Relaxed) as f64 / 1000.

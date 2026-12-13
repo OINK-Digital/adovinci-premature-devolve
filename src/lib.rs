@@ -1,8 +1,10 @@
 pub mod api;
+pub mod broll;
 pub mod cache;
 pub mod media;
 pub mod model;
 pub mod render;
+pub mod speech;
 pub mod store;
 #[cfg(test)]
 mod tests;

@@ -8,7 +8,11 @@ use std::{
 pub fn source(p: &Project, m: &Media) -> Result<Project> {
     let mut q = Project::default();
     q.settings = p.settings.clone();
-    q.media.push(m.clone());
+    // A standalone source has no predecessors. Keep ordering on the project itself.
+    q.media.push(Media {
+        after: String::new(),
+        ..m.clone()
+    });
     let ops = q.place(m, if m.width == 0 { "A1" } else { "V1" }, 0, "place", true)?;
     q.apply(&ops)
 }
@@ -144,7 +148,16 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
             Ok(v)
         }
         "analyze" => analyze(s, p.asset(id)?, cancel),
-        "transcribe" => transcript(s, p.asset(id)?, cancel),
+        "transcribe" => {
+            let v = crate::speech::transcribe(s, p.asset(id)?, cancel, req["force"] == true)?;
+            if req["summary"] == true {
+                Ok(json!({"id":id,"cues":v["transcription"].as_array().map_or(0,Vec::len)}))
+            } else {
+                Ok(v)
+            }
+        }
+        "candidates" => crate::broll::candidates(s, &p, req),
+        "dialogue" => crate::speech::query(s, &p, req),
         "proxy" => {
             ensure!(rev()? == p.revision, "conflict");
             let v = if req["draft"] == true {

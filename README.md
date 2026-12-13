@@ -53,7 +53,16 @@ For Windows calibration obtain the [Media SDK](https://www.insta360.com/sdk/appl
 
 Without the SDK, Draft 360 attempts a geometric dual-fisheye projection. Expect orientation, seam and stabilisation errors. Final export requires a separate full-quality sphere. On Mac, edit a prepared proxy and reconnect the full sphere on Windows.
 
-Optional transcription needs whisper-cli from whisper.cpp on PATH and WHISPER_MODEL pointing to a local model. Select Transcribe on an asset with audio.
+### Find spoken lines and cover them with B-roll
+
+1. Install the optional local engine once. On Windows run `powershell -File .\scripts\install-transcription.ps1`. On macOS run `bash scripts/install-transcription-macos.sh` from the checkout with Homebrew available. Setup downloads [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases/tag/v1.9.2) and an [English model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.en.bin). The Mac script uses the Homebrew version. Audio stays on the computer.
+2. Choose **Dialogue → Sources** to search all recordings or **Timeline** to search audible edits. Queue transcription for missing recordings, or use **Transcribe** on one library item. Choose an audio track to isolate the narration. Refresh after an external transcription.
+3. Search for a phrase. Select its timecode to jump to it. **Caption** adds editable titles for complete matches in one undo step. Check for overlapping lines and existing titles first. Captions are snapshots, so review them after changing the cut.
+4. Select **B-roll** beside a timeline line. Enter descriptive tags or words, or leave it blank to browse available footage. Select a source time to preview the shot. **Add silent** inserts it on the chosen video track for the duration of the line. Use a track above the underlying picture. The original audio stays in place.
+
+The engine reads up to five minutes at a time. It prefers nearby silence when analysis is available. The cache stores local timestamps and text alongside the project. Protect these files like the recordings, including in travel copies. Use `WHISPER_CLI`, `WHISPER_MODEL` and `WHISPER_LANGUAGE` to override the executable, model and language. Use a multilingual model for languages other than English and request a fresh transcription after switching.
+
+Developers can run `powershell -File .\scripts\test-speech.ps1` on Windows to exercise the speech backend using synthetic narration.
 
 ## Local development and packaging
 

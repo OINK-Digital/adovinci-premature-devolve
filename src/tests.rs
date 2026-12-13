@@ -73,6 +73,9 @@ fn proxy_relocation_and_chronology() -> Result<()> {
     let m = Media {
         id: "X4".into(),
         name: "A.insv".into(),
+        width: 3840,
+        height: 1920,
+        duration: 10.,
         path: "Archive/A.insv".into(),
         raw: true,
         spherical: true,
@@ -93,6 +96,8 @@ fn proxy_relocation_and_chronology() -> Result<()> {
         ..Default::default()
     });
     assert_eq!(p.chronology()?[0].id, "DJI");
+    assert_eq!(api::source(&p, &p.media[0])?.end(), 300);
+    assert_eq!(p.media[0].after, "DJI");
     p.media[1].after = "X4".into();
     assert!(p.validate().is_err());
     Ok(())
@@ -547,5 +552,156 @@ fn missing_proxy_and_concurrent_return_never_replace_desktop() -> Result<()> {
     assert!(crate::travel::bring_back(&s, 3, &copy, &cancel, |_| {}).is_err());
     assert_eq!(s.read()?.title, "new home edit");
     assert_eq!(travel.read()?.title, "away");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local whisper.cpp and ADOVINCI_SPEECH_FIXTURE"]
+fn local_narration() -> Result<()> {
+    let dir = tempdir()?;
+    let s = Store::new(dir.path().join("Talk.ado"))?;
+    s.create()?;
+    let file = std::path::PathBuf::from(std::env::var("ADOVINCI_SPEECH_FIXTURE")?);
+    let m = probe(&s, &file)?;
+    s.change(0,"apply",&[json!({"op":"add_media","value":m}),json!({"op":"place","value":{"id":"voice","track":"A1","media":m.id,"start":30,"len":(m.duration*30.).round() as i64}})])?;
+    let cancel = Cancel::default();
+    let call = |q| api::call(&s, &q, &cancel, |_| {});
+    let request = json!({"action":"transcribe","id":m.id,"summary":true});
+    let summary = call(request.clone())?;
+    let path = cache(&s, &m).join("transcript.json");
+    let modified = path.metadata()?.modified()?;
+    assert_eq!(call(request)?, summary);
+    assert_eq!(path.metadata()?.modified()?, modified);
+    let result = call(json!({"action":"dialogue","query":"mountain","caption_track":"T1"}))?;
+    println!("{result}");
+    assert_eq!(result["total"], 1);
+    let cue = &result["cues"][0];
+    assert!(
+        cue["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("climb")
+    );
+    assert_eq!(
+        cue["start"],
+        30 + (cue["from_ms"].as_i64().unwrap() as f64 * 0.03).round() as i64
+    );
+    assert_eq!(s.read()?.revision, 1);
+    let p = s.change(1, "apply", result["ops"].as_array().unwrap())?;
+    assert_eq!(p.clips[1].text, cue["text"]);
+    assert_eq!(s.change(2, "undo", &[])?.clips.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn timed_dialogue_and_cutaways() -> Result<()> {
+    let dir = tempdir()?;
+    let s = Store::new(dir.path().join("Trip.ado"))?;
+    s.create()?;
+    let mut ops = vec![];
+    for id in ["voice", "bike", "other"] {
+        let path = dir.path().join(id);
+        fs::write(&path, id)?;
+        let m = Media {
+            id: id.into(),
+            path: id.into(),
+            name: id.into(),
+            fingerprint: fingerprint(&path)?,
+            audio: true,
+            duration: 20.,
+            width: if id == "bike" { 1920 } else { 0 },
+            height: 1080,
+            tags: if id == "bike" {
+                "river".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        let d = cache(&s, &m);
+        fs::create_dir_all(&d)?;
+        if id == "voice" {
+            fs::write(
+                d.join("transcript.json"),
+                json!({"fingerprint":m.fingerprint,"transcription":[
+                    {"offsets":{"from":0,"to":2000},"text":"Before sunrise"},
+                    {"offsets":{"from":3000,"to":5000},"text":"Crossing the river"}
+                ]})
+                .to_string(),
+            )?;
+        } else if id == "bike" {
+            fs::write(d.join("index.json"),json!({"fingerprint":m.fingerprint,"inferred":{"scenes":[5.,10.],"motion_2hz":vec![11;40]}}).to_string())?;
+        }
+        ops.push(json!({"op":"add_media","value":m}));
+    }
+    ops.extend([
+        json!({"op":"place","value":{"id":"voice1","media":"voice","track":"A1","source":1,"start":30,"speed":2,"len":90}}),
+        json!({"op":"place","value":{"id":"voice2","media":"voice","track":"A1","start":120,"speed":-1,"len":30}}),
+        json!({"op":"place","value":{"id":"unknown","media":"other","track":"A2","start":150,"len":30}}),
+        json!({"op":"place","value":{"id":"base","media":"bike","track":"V1","start":0,"len":150}})
+    ]);
+    let p = s.change(0, "apply", &ops)?;
+    let result = crate::speech::query(
+        &s,
+        &p,
+        &json!({"caption_track":"T1","gap_frames":12,"end":200}),
+    )?;
+    assert_eq!(result["cues"][0]["partial"], true);
+    assert_eq!(result["cues"][1]["start"], 60);
+    assert_eq!(result["cues"][1]["end"], 90);
+    assert_eq!(result["ops"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["gaps"],
+        json!([[0, 30], [45, 60], [90, 120], [180, 200]])
+    );
+    let captioned = p.apply(result["ops"].as_array().unwrap())?;
+    assert!(crate::speech::query(&s, &captioned, &json!({"caption_track":"T1"})).is_err());
+    assert_eq!(result["missing"], json!(["other"]));
+    assert_eq!(result["reversed_clips"], json!(["voice2"]));
+    for op in [
+        json!({"op":"track","id":"A1","value":{"mute":true}}),
+        json!({"op":"track","id":"A2","value":{"solo":true}}),
+    ] {
+        assert_eq!(
+            crate::speech::query(&s, &p.apply(&[op])?, &json!({}))?["total"],
+            0
+        );
+    }
+    let search = |p: &Project| crate::broll::candidates(&s, p, &json!({"query":"River","len":30}));
+    let hits = search(&p)?;
+    assert_eq!(hits["total"], 2);
+    assert_eq!(hits["items"][0]["source"], 7.);
+    assert_eq!(hits["items"][0]["motion"], 11);
+    let mut op = json!({"op":"broll","over":"V1","value":{"id":"shot","track":"V2","media":"bike","start":60,"len":30,"source":7}});
+    assert_eq!(p.apply(&[op.clone()])?.clips.len(), 5);
+    op["ambient"] = json!({"id":"fx","track":"A2","gain":-18});
+    let q = s.change(1, "apply", &[op.clone()])?;
+    assert_eq!(q.clips[4].link, q.clips[5].link);
+    assert!(!q.clips[4].link.is_empty());
+    assert_eq!(q.clips[4].params["gain"], -18.);
+    assert_eq!(
+        serde_json::to_value(&q.clips[..4])?,
+        serde_json::to_value(&p.clips)?
+    );
+    assert_eq!(search(&q)?["total"], 3);
+    op["value"]["id"] = json!("repeat");
+    op["ambient"]["id"] = json!("repeatfx");
+    op["value"]["start"] = json!(100);
+    assert!(format!("{:#}", q.apply(&[op.clone()]).unwrap_err()).contains("already used"));
+    assert!(
+        s.change(
+            2,
+            "apply",
+            &[
+                json!({"op":"track","id":"A2","value":{"locked":true}}),
+                json!({"op":"delete","id":"shot"}),
+                op
+            ]
+        )
+        .is_err()
+    );
+    assert!(!s.read()?.track("A2")?.locked);
+    assert_eq!(s.change(2, "undo", &[])?.clips.len(), 4);
     Ok(())
 }

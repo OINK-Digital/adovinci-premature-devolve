@@ -9,6 +9,8 @@ Copy-Item -LiteralPath "target\x86_64-pc-windows-msvc\release\adovinci.exe" -Des
 Copy-Item -LiteralPath "README.md" -Destination $dest.FullName
 $docs = New-Item -ItemType Directory -Force -Path (Join-Path $dest.FullName 'docs')
 Copy-Item -Path 'docs/*.md' -Destination $docs.FullName
-$files = @((Join-Path $dest.FullName 'README.md'),(Join-Path $dest.FullName 'adovinci.exe'),$docs.FullName)
+$scripts = New-Item -ItemType Directory -Force -Path (Join-Path $dest.FullName 'scripts')
+Copy-Item -LiteralPath 'scripts/install-transcription.ps1' -Destination $scripts.FullName
+$files = @($scripts.FullName,(Join-Path $dest.FullName 'README.md'),(Join-Path $dest.FullName 'adovinci.exe'),$docs.FullName)
 Compress-Archive -Path $files -DestinationPath "dist\AdoVinci-windows-x64.zip" -Force
 Write-Output "$($dest.FullName)\adovinci.exe"

@@ -439,6 +439,7 @@ impl Editor {
                     }
                 }
                 "Voiceover" => self.voice_ui(ui),
+                "Dialogue" => self.dialogue_ui(ui),
                 _ => {}
             });
         if !open {

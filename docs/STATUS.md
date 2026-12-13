@@ -24,7 +24,7 @@ This is a Windows development milestone. It does not establish all release crite
 | Structured control | Rust API and documented JSON-lines client in main.rs and agent.rs | Exercise external process protocol during manual editing |
 | Large batches | 150 operations validate, apply and undo as one. Two concurrent writers produce one winner. | Run a large real mixed-media draft while the desktop is open |
 | Manual revisions | All changes use same edit operations and version history | Review external edits and undo in the UI |
-| Reusable analysis | Synthetic index reuse and audio measurements | Real speech, scene accuracy, optional local whisper.cpp and model setup |
+| Reusable analysis | Windows whisper.cpp and base.en recognised a synthetic sentence, reused its cache and placed an undoable caption on frames [115, 197). Synthetic cutaways preserved the original tracks and blocked repeated ranges. | Real speech, scene accuracy, multi-hour recordings, manual caption review, Apple Silicon setup |
 | Original-quality export | Synthetic original MP4, WAV, proxy-only fallback with explicit permission | Validate production codecs, quality, hardware encoders, HDR, colour and long renders |
 | Offline | No cloud client, external local FFmpeg and optional local whisper.cpp | Verify an offline clean installation with local tools |
 

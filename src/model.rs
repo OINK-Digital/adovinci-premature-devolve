@@ -544,6 +544,7 @@ impl Project {
                 self.asset(id)?;
                 self.media.retain(|m| m.id != id)
             }
+            "broll" => crate::broll::place(self, op)?,
             mode @ ("place" | "append" | "insert" | "overwrite") => {
                 let mut c: Clip = serde_json::from_value(v.clone())?;
                 self.unlocked(&c.track)?;

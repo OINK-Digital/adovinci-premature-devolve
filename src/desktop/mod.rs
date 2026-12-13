@@ -1,4 +1,5 @@
 mod dialogs;
+mod dialogue;
 mod inspector;
 mod library;
 mod timeline;
@@ -119,6 +120,7 @@ pub struct Editor {
     snap: bool,
     linked: bool,
     mode: String,
+    dialogue: dialogue::Dialogue,
     jobs: VecDeque<Task>,
     job: Option<Job>,
     paused: bool,
@@ -172,6 +174,7 @@ impl Editor {
             snap: true,
             linked: true,
             mode: "place".into(),
+            dialogue: Default::default(),
             jobs: VecDeque::new(),
             job: None,
             paused: false,
@@ -211,6 +214,7 @@ impl Editor {
             Ok((s, p)) => {
                 self.job = None;
                 self.jobs.clear();
+                self.dialogue = Default::default();
                 self.paused = false;
                 self.assets = Default::default();
                 self.voice = Voice {
@@ -343,6 +347,7 @@ impl Editor {
                             }
                         }
                         Msg::Done(s) => {
+                            self.dialogue.invalidate();
                             self.status = s;
                             self.assets.next_load = None
                         }
@@ -513,7 +518,7 @@ impl Editor {
                 {
                     self.dialog = "Export".into()
                 }
-                for d in ["Project", "Voiceover", "History"] {
+                for d in ["Project", "Voiceover", "Dialogue", "History"] {
                     if ui.button(d).clicked() {
                         self.dialog = d.into()
                     }
