@@ -64,7 +64,7 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
             let mut motion = vec![];
             let mut n = 0;
             while reader.read_exact(&mut buf).is_ok() {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.checkpoint().is_err() {
                     let _ = child.kill();
                     let _ = child.wait();
                     anyhow::bail!("cancelled")
@@ -105,7 +105,7 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
         let mut max = 0f64;
         let mut mean = 0.;
         while reader.read_exact(&mut buf).is_ok() {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.checkpoint().is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
                 anyhow::bail!("cancelled")
@@ -199,17 +199,48 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
     time::Duration,
 };
-pub type Cancel = Arc<AtomicBool>;
+#[derive(Default)]
+pub struct Control {
+    cancelled: AtomicBool,
+    paused: AtomicBool,
+    permille: AtomicU32,
+}
+pub type Cancel = Arc<Control>;
+impl Control {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release)
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+    pub fn pause(&self, value: bool) {
+        self.paused.store(value, Ordering::Release)
+    }
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+    pub fn progress(&self) -> f64 {
+        self.permille.load(Ordering::Relaxed) as f64 / 1000.
+    }
+    pub fn checkpoint(&self) -> Result<()> {
+        while self.paused() && !self.cancelled() {
+            thread::sleep(Duration::from_millis(25))
+        }
+        ensure!(!self.cancelled(), "cancelled");
+        Ok(())
+    }
+}
+
 pub fn command(program: &str) -> Command {
     #[cfg(target_os = "macos")]
     let absolute = [
@@ -236,10 +267,11 @@ pub fn ff() -> Command {
     c
 }
 pub fn run(c: &mut Command, cancel: &Cancel) -> Result<()> {
+    cancel.checkpoint()?;
     let mut f = tempfile::tempfile()?;
     let mut child = c.stdout(Stdio::null()).stderr(f.try_clone()?).spawn()?;
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             let _ = child.kill();
             let _ = child.wait();
             anyhow::bail!("cancelled")
@@ -251,7 +283,7 @@ pub fn run(c: &mut Command, cancel: &Cancel) -> Result<()> {
                 f.take(8192).read_to_string(&mut msg)?;
                 anyhow::bail!("{status} {msg}")
             }
-            return Ok(());
+            return cancel.checkpoint();
         }
         thread::sleep(Duration::from_millis(20))
     }
@@ -498,6 +530,94 @@ pub fn probe(store: &Store, path: &Path) -> Result<Media> {
     }
     Ok(m)
 }
+/// Drain a fragmented MP4 into a private file. When the reader waits, the bounded
+/// OS pipe fills and FFmpeg stops producing packets without losing encoder state.
+fn encode_proxy(cmd: &mut Command, path: &Path, duration: f64, cancel: &Cancel) -> Result<()> {
+    cancel.checkpoint()?;
+    let mut file = File::create_new(path)?;
+    let report = path.with_extension("progress");
+    let mut errors = tempfile::tempfile()?;
+    let mut child = cmd
+        .args([
+            "-bf",
+            "0",
+            "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof",
+            "-use_editlist",
+            "1",
+            "-avoid_negative_ts",
+            "disabled",
+            "-frag_duration",
+            "250000",
+            "-progress",
+        ])
+        .arg(&report)
+        .args(["-f", "mp4", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(errors.try_clone()?)
+        .spawn()?;
+    let mut pipe = child.stdout.take().context("missing proxy stream")?;
+    let (status, copy) = thread::scope(|scope| -> Result<_> {
+        let writer = scope.spawn(move || -> Result<()> {
+            let mut buffer = [0u8; 65536];
+            loop {
+                cancel.checkpoint()?;
+                let n = pipe.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buffer[..n])?;
+            }
+            file.sync_all()?;
+            Ok(())
+        });
+        let mut sampled = std::time::Instant::now();
+        let status = loop {
+            // Dropping the reader closes the pipe on write failure.
+            if cancel.cancelled() {
+                let _ = child.kill();
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if sampled.elapsed() >= Duration::from_millis(400) {
+                sampled = std::time::Instant::now();
+                if let Ok(mut report) = File::open(&report) {
+                    let size = report.metadata().map_or(0, |m| m.len());
+                    let _ = report.seek(SeekFrom::Start(size.saturating_sub(2048)));
+                    let mut tail = String::new();
+                    let _ = report.read_to_string(&mut tail);
+                    if let Some(us) = tail
+                        .lines()
+                        .rev()
+                        .find_map(|line| line.strip_prefix("out_time_us=")?.parse::<f64>().ok())
+                    {
+                        cancel.permille.store(
+                            (us / 1000. / duration).clamp(0., 999.) as u32,
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(30));
+        };
+        Ok((
+            status,
+            writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("proxy writer stopped"))?,
+        ))
+    })?;
+    cancel.checkpoint()?;
+    copy?;
+    if !status.success() {
+        errors.rewind()?;
+        let mut msg = String::new();
+        errors.take(8192).read_to_string(&mut msg)?;
+        anyhow::bail!("proxy encoder {status} {msg}")
+    }
+    Ok(())
+}
 pub fn prepare(
     s: &Store,
     m: &Media,
@@ -552,32 +672,34 @@ pub fn prepare(
     let tmp = tempfile::tempdir_in(&dir)?;
     let output = tmp.path().join("preview.mp4");
     let mut c = ff();
-    c.arg("-i")
-        .arg(source)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-vf",
-            &format!("scale='min(iw,{width})':-2:flags=fast_bilinear,format=yuv420p"),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            &crf.to_string(),
-            "-g",
-            "12",
-            "-threads",
-            if settings.battery { "1" } else { "3" },
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-        ])
-        .arg(&output);
-    run(&mut c, cancel)?;
+    c.arg("-i").arg(source).args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        &format!("scale='min(iw,{width})':-2:flags=fast_bilinear,format=yuv420p"),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        &crf.to_string(),
+        "-g",
+        "12",
+        "-threads",
+        if settings.battery { "1" } else { "3" },
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+    ]);
+    encode_proxy(&mut c, &output, m.duration, cancel)?;
+    let info = inspect(s, &output)?;
+    ensure!(
+        info.audio == m.audio && (info.duration - m.duration).abs() < 0.25,
+        "proxy has inconsistent duration or audio"
+    );
     fs::rename(output, &dest)?;
     register_proxy(&dest)?;
     Ok(json!({"sphere":m.sphere,"proxy":s.relative(&dest)}))
@@ -653,9 +775,8 @@ pub fn draft_sphere(s: &Store, m: &Media, settings: &Settings, cancel: &Cancel) 
         "12",
         "-c:a",
         "aac",
-    ])
-    .arg(&dest);
-    run(&mut cmd, cancel)?;
+    ]);
+    encode_proxy(&mut cmd, &dest, m.duration, cancel)?;
     let out = inspect(s, &dest)?;
     ensure!(
         (out.duration - m.duration).abs() < 0.25 && out.width == out.height * 2,
@@ -719,4 +840,74 @@ pub fn clear_unused(s: &Store, p: &Project) -> Result<u64> {
         }
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use std::time::Instant;
+    #[test]
+    fn paused_encode_continues_in_place_and_cancel_releases_worker() -> Result<()> {
+        for abort in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let dest = tmp.path().join("partial.mp4");
+            let control = Cancel::default();
+            let signal = control.clone();
+            let target = dest.clone();
+            let worker = thread::spawn(move || {
+                let mut c = ff();
+                c.args([
+                    "-readrate",
+                    "2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:r=30:d=4",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-threads",
+                    "1",
+                    "-g",
+                    "6",
+                    "-tune",
+                    "zerolatency",
+                ]);
+                encode_proxy(&mut c, &target, 4., &signal)
+            });
+            let start = Instant::now();
+            while control.progress() == 0. && !worker.is_finished() && start.elapsed().as_secs() < 8
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if worker.is_finished() || control.progress() == 0. {
+                control.cancel();
+                worker.join().unwrap()?;
+                anyhow::bail!("missing intermediate proxy progress");
+            }
+            control.pause(true);
+            thread::sleep(Duration::from_millis(200));
+            let bytes = dest.metadata()?.len();
+            thread::sleep(Duration::from_millis(250));
+            let held = dest.metadata()?.len();
+            if abort {
+                control.cancel()
+            } else {
+                control.pause(false)
+            }
+            let result = worker.join().unwrap();
+            assert!(bytes > 0);
+            assert_eq!(bytes, held);
+            if abort {
+                assert!(result.unwrap_err().to_string().contains("cancelled"))
+            } else {
+                result?;
+                assert!(dest.metadata()?.len() > held);
+                let s = Store::new(tmp.path().join("test.ado"))?;
+                assert!((inspect(&s, &dest)?.duration - 4.).abs() < 0.01);
+            }
+        }
+        Ok(())
+    }
 }

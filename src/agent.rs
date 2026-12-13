@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex},
     thread,
 };
 struct Job {
@@ -19,15 +19,27 @@ pub struct Session {
 impl Session {
     pub fn call(&mut self, s: Store, req: Value) -> Result<Value> {
         let action = req["action"].as_str().context("action required")?;
-        if matches!(action, "job" | "cancel") {
+        if matches!(action, "job" | "cancel" | "pause" | "resume") {
             let job = self
                 .jobs
                 .get(req["job"].as_str().context("job required")?)
                 .context("unknown job")?;
             if action == "cancel" {
-                job.cancel.store(true, Ordering::Relaxed)
+                job.cancel.cancel()
             }
-            return Ok(job.result.lock().unwrap().clone());
+            if matches!(action, "pause" | "resume") {
+                job.cancel.pause(action == "pause")
+            }
+            let mut result = job.result.lock().unwrap().clone();
+            if result["state"] == "running" {
+                if job.cancel.paused() {
+                    result["state"] = json!("paused")
+                }
+                if job.cancel.progress() > 0. {
+                    result["progress"] = json!(job.cancel.progress())
+                }
+            }
+            return Ok(result);
         }
         if req["background"] == true {
             ensure!(
@@ -75,6 +87,10 @@ impl Session {
         })
     }
     pub fn finish(&mut self) -> bool {
+        // EOF has no caller left to resume a job.
+        for job in self.jobs.values() {
+            job.cancel.pause(false)
+        }
         let mut ok = true;
         for (id, j) in &mut self.jobs {
             if let Some(worker) = j.worker.take() {

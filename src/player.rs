@@ -1,12 +1,24 @@
 use crate::sound::Speaker;
+use adovinci::cache::FrameCache;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+#[derive(PartialEq)]
+struct ViewKey {
+    path: PathBuf,
+    revision: u64,
+    source: Option<String>,
+    width: u32,
+    proxy: bool,
+}
+struct Snapshot {
+    key: ViewKey,
+    project: Arc<Project>,
+    cache: FrameCache,
+}
+
 use adovinci::{media::Cancel, model::*, render::*, store::*};
 use eframe::egui::*;
-use std::{
-    collections::VecDeque,
-    sync::{atomic::Ordering, mpsc},
-    thread,
-    time::Instant,
-};
+use std::{collections::VecDeque, sync::mpsc, thread, time::Instant};
 pub struct Player {
     pub speaker: Option<Speaker>,
     pub frame: i64,
@@ -18,9 +30,10 @@ pub struct Player {
     pub rgb: Vec<u8>,
     pub size: [usize; 2],
     pub error: String,
-    rx: Option<mpsc::Receiver<Result<Frames, String>>>,
+    rx: Option<mpsc::Receiver<Result<Arc<Frames>, String>>>,
     cancel: Cancel,
-    queue: VecDeque<Frames>,
+    queue: VecDeque<Arc<Frames>>,
+    snapshot: Option<Snapshot>,
     base: i64,
     until: i64,
     pub dirty: bool,
@@ -53,6 +66,7 @@ impl Default for Player {
             rx: None,
             cancel: Default::default(),
             queue: VecDeque::new(),
+            snapshot: None,
             base: 0,
             until: 0,
             dirty: false,
@@ -71,8 +85,13 @@ impl Drop for Player {
     }
 }
 impl Player {
+    pub fn invalidate(&mut self) {
+        self.snapshot = None;
+        self.last = None;
+        self.dirty = true;
+    }
     pub fn stop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
         self.rx = None;
         self.queue.clear();
         if let Some(s) = &self.speaker {
@@ -114,7 +133,28 @@ impl Player {
         };
         if self.dirty {
             let play = self.playing;
-            let q = q.clone();
+            let key = ViewKey {
+                path: s.0.clone(),
+                revision: p.revision,
+                source: self
+                    .source
+                    .as_ref()
+                    .and_then(|v| v.media.first())
+                    .map(|m| m.id.clone()),
+                width: self.width,
+                proxy: self.proxy,
+            };
+            if self.snapshot.as_ref().is_none_or(|view| view.key != key) {
+                let budget = if q.settings.battery { 32 } else { 96 };
+                self.snapshot = Some(Snapshot {
+                    key,
+                    project: Arc::new(q.clone()),
+                    cache: FrameCache::new(budget * 1024 * 1024),
+                });
+            }
+            let snapshot = self.snapshot.as_ref().unwrap();
+            let cache = snapshot.cache.clone();
+            let q = snapshot.project.clone();
             self.stop();
             self.dirty = false;
             self.error.clear();
@@ -137,45 +177,72 @@ impl Player {
             self.cancel = Cancel::default();
             let cancel = self.cancel.clone();
             let context = ctx.clone();
-            thread::spawn(move || {
-                let chunk = if play {
-                    (fps * 0.8).ceil().clamp(4., 48.) as i64
-                } else {
-                    1
-                };
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
+            if !play && let Some(hit) = cache.lookup(at, 1, false) {
+                self.rx = None;
+                self.queue.push_back(hit);
+            } else {
+                thread::spawn(move || {
+                    if !play {
+                        // Coalesce rapid scrub events before launching an external decoder.
+                        thread::sleep(Duration::from_millis(24));
+                        if cancel.cancelled() {
+                            return;
+                        }
                     }
-                    let count = if !play {
-                        1
-                    } else if reverse {
-                        chunk.min(at - a + 1)
+                    let [w, h] = preview_size(&q, width);
+                    let bytes_per_frame = w as i64 * h as i64 * 3;
+                    let cap = if q.settings.battery { 12 } else { 32 } * 1024 * 1024;
+                    let chunk = if play {
+                        ((fps * 0.8).ceil().clamp(4., 48.) as i64)
+                            .min((cap / bytes_per_frame).max(1))
                     } else {
-                        chunk.min(b - at)
+                        1
                     };
-                    if count <= 0 {
-                        break;
+                    loop {
+                        if cancel.cancelled() {
+                            break;
+                        }
+                        let count = if !play {
+                            1
+                        } else if reverse {
+                            chunk.min(at - a + 1)
+                        } else {
+                            chunk.min(b - at)
+                        };
+                        if count <= 0 {
+                            break;
+                        }
+                        let first = if play && reverse { at - count + 1 } else { at };
+                        let result = if let Some(hit) = cache.lookup(first, count, play) {
+                            Ok(hit)
+                        } else {
+                            frames(&store, &q, first, count, width, proxy, play, &cancel)
+                                .map(|data| {
+                                    let data = Arc::new(data);
+                                    if !cancel.cancelled() {
+                                        cache.insert(data.clone())
+                                    }
+                                    data
+                                })
+                                .map_err(|e| format!("{e:#}"))
+                        };
+                        let failed = result.is_err();
+                        if tx.send(result).is_err() {
+                            break;
+                        }
+                        context.request_repaint();
+                        if !play || failed {
+                            break;
+                        }
+                        at += if reverse { -count } else { count };
                     }
-                    let first = if play && reverse { at - count + 1 } else { at };
-                    let result = frames(&store, &q, first, count, width, proxy, &cancel)
-                        .map_err(|e| format!("{e:#}"));
-                    let failed = result.is_err();
-                    if tx.send(result).is_err() {
-                        break;
-                    }
-                    context.request_repaint();
-                    if !play || failed {
-                        break;
-                    }
-                    at += if reverse { -count } else { count };
-                }
-            });
+                });
+            }
         }
         if self.queue.len() < 2 {
             if let Some(rx) = &self.rx {
                 match rx.try_recv() {
-                    Ok(Ok(mut data)) => {
+                    Ok(Ok(data)) => {
                         if self.playing {
                             if let Some(speaker) = &self.speaker {
                                 let mut state = speaker.queue.lock().unwrap();
@@ -198,7 +265,7 @@ impl Player {
                             }
                             self.started.get_or_insert_with(Instant::now);
                         }
-                        data.samples.clear();
+
                         self.queue.push_back(data);
                     }
                     Ok(Err(e)) => {

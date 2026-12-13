@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     path::PathBuf,
-    sync::{atomic::Ordering, mpsc},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -64,14 +64,14 @@ enum Msg {
 struct Job {
     rx: mpsc::Receiver<Msg>,
     cancel: Cancel,
-    task: Task,
+    background: bool,
     name: String,
     start: Instant,
     progress: f64,
 }
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed)
+        self.cancel.cancel()
     }
 }
 #[derive(Default)]
@@ -98,6 +98,7 @@ struct Voice {
 }
 pub struct Editor {
     store: Option<Store>,
+    recovery: Option<Store>,
     p: Project,
     player: Player,
     assets: Assets,
@@ -146,6 +147,7 @@ impl Editor {
         let position = cc.storage.and_then(|s| eframe::get_value(s, "monitor"));
         let mut e = Self {
             store: None,
+            recovery: None,
             p: Project::default(),
             player: Player::default(),
             assets: Assets::default(),
@@ -186,15 +188,25 @@ impl Editor {
         e
     }
     fn open(&mut self, path: PathBuf, new: bool) {
-        let res = Store::new(path).and_then(|s| {
+        self.recovery = None;
+        let res = Store::new(&path).and_then(|s| {
             let p = if new { s.create()? } else { s.read()? };
             Ok((s, p))
         });
         match res {
-            Err(e) => self.status = format!("{e:#}"),
+            Err(e) => {
+                self.status = format!("{e:#}");
+                if let Ok(s) = Store::new(path)
+                    && s.history().is_dir()
+                    && s.read().is_err()
+                {
+                    self.recovery = Some(s)
+                }
+            }
             Ok((s, p)) => {
                 self.job = None;
                 self.jobs.clear();
+                self.paused = false;
                 self.assets = Default::default();
                 self.voice = Voice {
                     count: 3,
@@ -203,6 +215,7 @@ impl Editor {
                 };
                 self.player.source = None;
                 self.player.texture = None;
+                self.player.invalidate();
                 self.player.seek(0);
                 self.selected.clear();
                 self.clipboard.clear();
@@ -222,15 +235,24 @@ impl Editor {
                 self.p = q;
                 self.modified = fs::metadata(&s.0).and_then(|m| m.modified()).ok();
                 self.selected.retain(|id| self.p.index(id).is_ok());
-                if self.player.source.is_none()
-                    && !ops
-                        .iter()
-                        .all(|o| matches!(o["op"].as_str(), Some("media" | "add_media")))
+                if let Some(id) = self
+                    .player
+                    .source
+                    .as_ref()
+                    .and_then(|p| p.media.first())
+                    .map(|m| m.id.clone())
                 {
-                    self.player.dirty = true
-                }
-                if action != "apply" {
-                    self.player.dirty = true
+                    if action != "apply"
+                        || ops
+                            .iter()
+                            .any(|op| op["id"] == id || op["op"] == "settings")
+                    {
+                        self.player.source =
+                            self.p.asset(&id).and_then(|m| api::source(&self.p, m)).ok();
+                        self.player.invalidate();
+                    }
+                } else if action != "apply" || ops.iter().any(|op| op["op"] != "add_media") {
+                    self.player.invalidate();
                 }
                 self.status = format!("Saved   /   Revision {}", self.p.revision)
             }
@@ -260,12 +282,21 @@ impl Editor {
                             format!("Loaded external edit   /   Revision {}", self.p.revision)
                     }
                 }
-                Err(e) => self.status = e.to_string(),
+                Err(e) => {
+                    self.status = e.to_string();
+                    self.modified = stamp;
+                    self.recovery = Some(s.clone())
+                }
             }
         }
     }
     fn jobs(&mut self, ctx: &Context) {
         if let Some(j) = &mut self.job {
+            j.cancel
+                .pause(self.paused || j.background && self.player.playing);
+            if j.cancel.progress() > 0. {
+                j.progress = j.cancel.progress()
+            }
             match j.rx.try_recv() {
                 Ok(Msg::Progress(v)) => j.progress = v,
                 Ok(msg) => {
@@ -345,7 +376,7 @@ impl Editor {
         self.job = Some(Job {
             rx,
             cancel: cancel.clone(),
-            task: task.clone(),
+            background: matches!(&task, Task::Process(_, _)),
             name,
             start: Instant::now(),
             progress: 0.,
@@ -478,10 +509,9 @@ impl Editor {
                     .clicked()
                 {
                     self.paused = !self.paused;
-                    if self.paused {
-                        if let Some(j) = self.job.take() {
-                            self.jobs.push_front(j.task.clone())
-                        }
+                    if let Some(j) = &self.job {
+                        j.cancel
+                            .pause(self.paused || j.background && self.player.playing)
                     }
                 }
                 ui.small(format!("{} queued", self.jobs.len()));
@@ -508,6 +538,21 @@ impl eframe::App for Editor {
         self.jobs(ctx);
         TopBottomPanel::top("header").show(ctx, |ui| self.header(ui));
         TopBottomPanel::bottom("status").show(ctx, |ui| self.footer(ui));
+        if let Some(s) = self.recovery.clone() {
+            Window::new("Recover project").collapsible(false).show(ctx,|ui|{
+                ui.label(s.0.display().to_string());
+                ui.label("Open the latest valid snapshot in a new project beside the original. Keep the original media and data folder.");
+                ui.horizontal(|ui|{
+                    if ui.button("Recover a copy").clicked(){
+                        match s.recover(None){
+                            Ok((copy,n))=>{self.open(copy.0,false);self.status=format!("Opened recovered copy from revision {n}")},
+                            Err(e)=>self.status=format!("{e:#}")
+                        }
+                    }
+                    if ui.button("Dismiss").clicked(){self.recovery=None}
+                });
+            });
+        }
         if self.store.is_none() {
             CentralPanel::default().show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
@@ -521,6 +566,18 @@ impl eframe::App for Editor {
                     {
                         if let Some(f) = dialog().set_file_name("Journey.ado").save_file() {
                             self.open(f, true)
+                        }
+                    }
+                    if ui.button("Recover from history folder").clicked() {
+                        if let Some(folder) = FileDialog::new().pick_folder() {
+                            if folder
+                                .file_name()
+                                .is_some_and(|v| v.to_string_lossy().ends_with(".ado.history"))
+                            {
+                                self.recovery = Store::new(folder.with_extension("")).ok();
+                            } else {
+                                self.status = "Select a folder ending in .ado.history".into()
+                            }
                         }
                     }
                     if ui

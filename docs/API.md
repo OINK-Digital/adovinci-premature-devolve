@@ -15,7 +15,7 @@ From the repository root in PowerShell, using a new project name, send the follo
 '@ | .\dist\AdoVinci\adovinci.exe api Departure.ado
 ```
 
-Every mutation except create requires the current revision. Fetch info first. A stale revision rejects the entire request. A successful apply saves immediately and represents one undo step. The desktop polls for new revisions. A validation error includes the zero-based operation position. Validate runs the same edits on a copy. IDs omitted when adding objects are generated each time, so assign your own IDs when referencing new objects in a batch. Use letters, digits, underscores and hyphens only.
+Every edit to an existing project requires the current revision. Recovery creates a separate file. Fetch info first. A stale revision rejects the entire request. A successful apply saves immediately and represents one undo step. The desktop polls for new revisions. A validation error includes the zero-based operation position. Validate runs the same edits on a copy. IDs omitted when adding objects are generated each time, so assign your own IDs when referencing new objects in a batch. Use letters, digits, underscores and hyphens only.
 
 ## Read and manage
 
@@ -23,6 +23,7 @@ Every mutation except create requires the current revision. Fetch info first. A 
 | --- | --- |
 | create, open, info | New .ado without overwrite, full project, or compact summary and settings. Unsaved is false for committed state. |
 | checkpoint, undo, redo | Supply revision. Undo and redo advance revision numbers. |
+| recover | Optional snapshot number. Writes a fresh sibling project and returns path, snapshot and revision. Without a number it selects the newest valid snapshot. Both versions and recover work with an unreadable or missing main file. |
 | versions, restore | List snapshot numbers. To restore use revision and ops containing the single target number. |
 | timeline | Optional start, end or clip id. Returns intersecting clips, tracks, markers and effect presets. |
 | import | revision, paths array of files and directories. Returns added IDs and duplicate candidates. Import is transactional. Explicitly schedule proxy and analyze after CLI imports. |
@@ -37,7 +38,7 @@ Every mutation except create requires the current revision. Fetch info first. A 
 | validate, apply | revision and ordered ops array. Both check locks, references, timing and key order. |
 | render | path and options. Supply a media id for a source segment instead of a timeline render. Optional view contains camera parameters for that source. |
 
-For render, analyze, transcribe or proxy add `"background":true`. Keep the same process alive. Poll with `{"action":"job","job":"ID"}` or send `{"action":"cancel","job":"ID"}`. Up to two concurrent jobs. Closing stdin waits for outstanding jobs. A background proxy commit can conflict if the timeline changes. Query info and resubmit from the latest revision. Jobs and their IDs are process-local.
+For render, analyze, transcribe or proxy add `"background":true`. Keep the same process alive. Poll with `{"action":"job","job":"ID"}` or send `{"action":"cancel","job":"ID"}`. Use pause and resume with the same job field. A proxy job blocks its output reader when paused, and reports fractional progress while encoding. Other tasks pause at processing boundaries. Up to two concurrent jobs. Closing stdin resumes paused jobs and waits for outstanding jobs. A background proxy commit can conflict if the timeline changes. Query info and resubmit from the latest revision. Jobs and their IDs are process-local.
 
 ## Edit operations
 

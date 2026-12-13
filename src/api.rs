@@ -40,6 +40,17 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
     if action == "create" {
         return Ok(serde_json::to_value(s.create()?)?);
     }
+    if action == "versions" {
+        return Ok(json!(s.versions()?));
+    }
+    if action == "recover" {
+        let revision = req
+            .get("snapshot")
+            .map(|v| v.as_u64().context("snapshot number required"))
+            .transpose()?;
+        let (copy, restored) = s.recover(revision)?;
+        return Ok(json!({"path":copy.0,"snapshot":restored,"revision":0}));
+    }
     let p = s.read()?;
     let id = req["id"].as_str().unwrap_or("");
     let rev = || req["revision"].as_u64().context("revision required");
@@ -82,23 +93,6 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
         "info" => Ok(
             json!({"revision":p.revision,"title":p.title,"settings":p.settings,"unsaved":false,"end":p.end(),"media":p.media.len(),"clips":p.clips.len(),"range":p.range}),
         ),
-        "versions" => {
-            let mut v: Vec<_> = fs::read_dir(s.history())
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    if p.extension()? == "json" {
-                        p.file_stem()?.to_str()?.parse::<u64>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            v.sort();
-            Ok(json!(v))
-        }
         "timeline" => {
             let a = req["start"].as_i64().unwrap_or(0);
             let b = req["end"].as_i64().unwrap_or(i64::MAX);

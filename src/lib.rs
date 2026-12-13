@@ -1,4 +1,5 @@
 pub mod api;
+pub mod cache;
 pub mod media;
 pub mod model;
 pub mod render;

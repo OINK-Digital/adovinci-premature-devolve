@@ -32,9 +32,11 @@ Use Command for Ctrl on Mac. Editing text or opening a dialog suspends shortcuts
 
 ## Travel and recovery
 
-Edits save immediately. Trip.ado contains the current JSON project, Trip.ado.history holds previous revisions and undo stacks and Trip.ado.lock coordinates writers. History restores an older revision as a new edit. For a damaged project, copy a numbered JSON snapshot to a fresh .ado filename beside the project. Preserve the original data directory and duplicate it under the new project name for new cache entries.
+Edits save immediately. Trip.ado contains the current JSON project, Trip.ado.history holds previous revisions and undo stacks and Trip.ado.lock coordinates writers. History restores an older revision as a new edit. If a project fails to open, choose **Recover a copy**. If the main file is missing, choose **Recover from history folder** on the start screen and select Trip.ado.history. Recovery uses the newest valid snapshot and creates a new sibling project with fresh history. It leaves the original files untouched. Retain the old data directory because recovered references still point there. Regenerate analysis indexes for the new project as needed.
 
 **Trip.ado.data includes original voice recordings.** Keep this directory with the project. For proxy travel bring active proxies, stills, LUTs, audio, history and recordings. Include externally referenced proxies. Leave large video originals and full-quality stitches at home. Preserve relative paths. Relink by filename and sampled fingerprint searches the project folder and its Media subfolder. Use Relink for other locations. Project → Clear superseded proxies removes old generated previews. Restoring an old revision may then require regenerating a proxy. Copy back with both editors closed and include new commentary.
+
+**Processing controls** — Pause retains an active FFmpeg proxy encode in memory. Resume continues the same file. Playback automatically suspends proxy output and indexing. Exports wait between segments. Vendor stitching and transcription may finish their current subprocess before pausing. Cancel discards the unfinished output. Closing the application ends the in-memory queue.
 
 ## Insta360 and transcription
 

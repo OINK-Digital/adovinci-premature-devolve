@@ -430,16 +430,9 @@ impl Editor {
                     }
                 }
                 "History" => {
-                    for n in (0..self.p.revision).rev() {
-                        if self
-                            .store
-                            .as_ref()
-                            .unwrap()
-                            .history()
-                            .join(format!("{n:012}.json"))
-                            .exists()
-                            && ui.button(format!("Restore revision {n}")).clicked()
-                        {
+                    let versions=self.store.as_ref().unwrap().versions().unwrap_or_default();
+                    for n in versions.into_iter().rev(){
+                        if ui.button(format!("Restore revision {n}")).clicked(){
                             self.change("restore", vec![json!(n)]);
                             self.dialog.clear();
                             break;

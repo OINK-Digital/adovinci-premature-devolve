@@ -58,6 +58,10 @@ impl Store {
     }
     pub fn create(&self) -> Result<Project> {
         let _lock = self.lock()?;
+        ensure!(
+            !self.history().exists() && !self.data().exists(),
+            "Existing project data or history found. Recover it or use another name."
+        );
         let p = Project {
             title: self.0.file_stem().unwrap().to_string_lossy().into(),
             ..Default::default()
@@ -74,6 +78,69 @@ impl Store {
     }
     fn version(&self, n: u64) -> PathBuf {
         self.history().join(format!("{n:012}.json"))
+    }
+    /// List snapshots even when the current project is unreadable. Ignore unrecognised
+    /// files so a manually copied JSON file cannot become a recovery candidate.
+    pub fn versions(&self) -> Result<Vec<u64>> {
+        let dir = self.history();
+        if !dir.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for item in fs::read_dir(dir)? {
+            let entry = item?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(n) = path
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                if path == self.version(n) {
+                    ids.push(n)
+                }
+            }
+        }
+        ids.sort_unstable();
+        Ok(ids)
+    }
+    fn snapshot(&self, n: u64) -> Result<Project> {
+        let path = self.version(n);
+        ensure!(!path.is_symlink(), "snapshot is a symbolic link");
+        let project: Project =
+            serde_json::from_slice(&fs::read(path).with_context(|| format!("snapshot {n}"))?)?;
+        ensure!(project.revision == n, "snapshot revision mismatch");
+        project.validate()?;
+        Ok(project)
+    }
+    /// Recovery always creates a fresh sibling. All relative source references,
+    /// including proxies and recorded takes, keep their original meaning.
+    pub fn recover(&self, revision: Option<u64>) -> Result<(Self, u64)> {
+        let _lock = self.lock()?;
+        let mut project = if let Some(n) = revision {
+            self.snapshot(n)?
+        } else {
+            self.versions()?
+                .into_iter()
+                .rev()
+                .find_map(|n| self.snapshot(n).ok())
+                .context("no valid project snapshots available")?
+        };
+        let restored = project.revision;
+        let stem = self
+            .0
+            .file_stem()
+            .context("project name missing")?
+            .to_string_lossy();
+        let copy = Self::new(
+            self.root()
+                .join(format!("{stem}-recovered-{restored}-{}.ado", &uid()[..8])),
+        )?;
+        project.revision = 0;
+        write(&copy.0, &serde_json::to_vec(&project)?, false)?;
+        Ok((copy, restored))
     }
     fn save(
         &self,
@@ -126,7 +193,7 @@ impl Store {
                             .context("expected revision")?
                     }
                 };
-                serde_json::from_slice(&fs::read(self.version(n))?)?
+                self.snapshot(n)?
             }
             "apply" | "checkpoint" | "validate" => {
                 let p = old.apply(ops)?;

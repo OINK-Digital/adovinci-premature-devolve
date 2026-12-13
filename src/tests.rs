@@ -161,7 +161,7 @@ fn container_timing_and_proxy_pipeline() -> Result<()> {
             "-f",
             "lavfi",
             "-i",
-            "anullsrc=d=2",
+            "aevalsrc=if(between(t\\,0.5\\,0.6)\\,0.6*sin(440*2*PI*t)\\,0):d=2:s=44100",
             "-c:v",
             "libx264",
             "-c:a",
@@ -176,6 +176,30 @@ fn container_timing_and_proxy_pipeline() -> Result<()> {
     p.settings.proxy_width = 160;
     let proxy = prepare(&s, &m, &p.settings, &cancel, false)?;
     m.proxy = proxy["proxy"].as_str().unwrap().into();
+    let encoded = probe(&s, &s.resolve(&m.proxy))?;
+    let video_duration = encoded.metadata["streams"][0]["duration"]
+        .as_str()
+        .unwrap()
+        .parse::<f64>()?;
+    assert!((video_duration - 2.).abs() < 0.001);
+    let onset = |src: &std::path::Path| -> Result<usize> {
+        let out = ff()
+            .arg("-i")
+            .arg(src)
+            .args(["-vn", "-ac", "1", "-ar", "44100", "-f", "s16le", "pipe:1"])
+            .output()?;
+        Ok(out
+            .stdout
+            .chunks_exact(2)
+            .position(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 5000)
+            .unwrap())
+    };
+    let source_start = onset(&path)?;
+    let proxy_start = onset(&s.resolve(&m.proxy))?;
+    assert!(
+        source_start.abs_diff(proxy_start) < 44,
+        "proxy onset {proxy_start}, original {source_start}"
+    );
     let mut q = api::source(&p, &m)?;
     let id = q.clips.last().unwrap().id.clone();
     q=q.apply(&[
@@ -323,5 +347,45 @@ fn concurrent_changes_only_one_writer_commits() -> Result<()> {
     assert_eq!(results.iter().filter(|x| x.is_ok()).count(), 1);
     assert_eq!(s.read()?.revision, 1);
     assert_eq!(s.change(1, "undo", &[])?.title, "shared");
+    Ok(())
+}
+
+#[test]
+fn recovery_skips_broken_snapshots_and_preserves_originals() -> Result<()> {
+    let root = tempdir()?;
+    let s = Store::new(root.path().join("Field.ado"))?;
+    s.create()?;
+    let voice = s.data().join("Recordings").join("take.wav");
+    fs::create_dir_all(voice.parent().unwrap())?;
+    fs::write(&voice, b"keep")?;
+    s.change(0,"apply",&[json!({"op":"add_media","value":{"id":"voice","name":"take.wav","path":s.relative(&voice),"duration":3.0,"audio":true}})])?;
+    s.change(
+        1,
+        "apply",
+        &[json!({"op":"place","value":{"media":"voice","track":"A1","len":90}})],
+    )?;
+    s.change(2, "checkpoint", &[])?;
+    fs::write(&s.0, b"corrupt current project")?;
+    fs::write(s.history().join("000000000002.json"), b"broken snapshot")?;
+    fs::write(
+        s.history().join("000000000003.json"),
+        fs::read(s.history().join("000000000000.json"))?,
+    )?;
+    assert!(s.recover(Some(2)).is_err());
+    assert!(s.recover(Some(3)).is_err());
+    let cancel = Default::default();
+    let versions = api::call(&s, &json!({"action":"versions"}), &cancel, |_| {})?;
+    assert_eq!(versions, json!([0, 1, 2, 3]));
+    let result = api::call(&s, &json!({"action":"recover"}), &cancel, |_| {})?;
+    assert_eq!(result["snapshot"], 1);
+    let recovered = Store::new(result["path"].as_str().unwrap())?;
+    let p = recovered.read()?;
+    assert_eq!(p.revision, 0);
+    assert_eq!(recovered.locate(p.asset("voice")?, false)?, voice);
+    assert_eq!(fs::read(&voice)?, b"keep");
+    assert_eq!(fs::read(&s.0)?, b"corrupt current project");
+    fs::remove_file(&s.0)?;
+    assert!(s.create().is_err());
+    assert_eq!(s.recover(None)?.1, 1);
     Ok(())
 }

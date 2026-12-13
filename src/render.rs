@@ -37,10 +37,13 @@ impl Default for Output {
     }
 }
 fn expr(c: &Clip, key: &str, default: f64, offset: i64, fps: f64, var: &str) -> String {
-    let Some(keys) = c.keys.get(key).filter(|k| !k.is_empty()) else {
-        return c.at(key, 0., default).to_string();
+    envelope(c.keys.get(key), c.at(key, 0., default), offset, fps, var)
+}
+fn envelope(keys: Option<&Vec<Key>>, base: f64, offset: i64, fps: f64, var: &str) -> String {
+    let Some(keys) = keys.filter(|keys| !keys.is_empty()) else {
+        return base.to_string();
     };
-    let x = format!("({var}*{fps}+{offset})");
+    let x = format!("({var}*{fps}+({offset}))");
     let mut v = keys.last().unwrap().value.to_string();
     for pair in keys.windows(2).rev() {
         let (a, b) = (&pair[0], &pair[1]);
@@ -75,21 +78,51 @@ fn commands(
     fps: f64,
     mut vals: impl FnMut(i64) -> Vec<(&'static str, f64)>,
 ) -> Result<String> {
-    let file = format!("{name}.cmd");
-    let mut data = String::new();
-    for i in 0..len {
-        let opts = vals(i)
+    schedule(dir, name, len, fps, |i| {
+        vals(i)
             .into_iter()
-            .map(|(k, v)| format!("{name} {k} {v:.6}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        data.push_str(&format!(
-            "{:.8} {opts};\n",
-            ((i as f64 - 0.1) / fps).max(0.)
-        ))
+            .map(|(k, v)| (k.to_string(), format!("{v:.10}")))
+            .collect()
+    })
+}
+
+fn schedule(
+    dir: &Path,
+    name: &str,
+    len: i64,
+    fps: f64,
+    mut values: impl FnMut(i64) -> Vec<(String, String)>,
+) -> Result<String> {
+    // Filter instances are initialized at the local start. Only send changes.
+    let mut previous: Map<String> = values(0).into_iter().collect();
+    let mut data = String::new();
+    for i in 1..len {
+        let mut changes = vec![];
+        for (k, v) in values(i) {
+            if previous.get(&k) != Some(&v) {
+                changes.push(format!("{name} {k} '{v}'"));
+                previous.insert(k, v);
+            }
+        }
+        if !changes.is_empty() {
+            data.push_str(&format!(
+                "{:.9} {};\n",
+                (i as f64 - 0.1) / fps,
+                changes.join(",")
+            ))
+        }
     }
+    if data.is_empty() {
+        return Ok(String::new());
+    }
+    let file = format!("{name}.cmd");
     fs::write(dir.join(&file), data)?;
-    Ok(format!(",sendcmd=f={file}"))
+    let command = if name.starts_with("equalizer@") {
+        "asendcmd"
+    } else {
+        "sendcmd"
+    };
+    Ok(format!(",{command}=f={file}"))
 }
 fn effects(
     dir: &Path,
@@ -111,6 +144,7 @@ fn effects(
         };
         let p = |k: &str, d: f64| at(k, d, 0);
         let id = format!("fx{n}_{i}");
+        let amount = |d, var| envelope(e.keys.get("amount"), p("amount", d), offset, fps, var);
         match e.kind.as_str() {
             "blur" => {
                 if !e.keys.is_empty() {
@@ -120,28 +154,50 @@ fn effects(
                 }
                 filters += &format!(",gblur@{id}=sigma={}:planes=7", p("amount", 2.))
             }
+            "sharpen" if e.keys.get("amount").is_some_and(|k| k.len() > 1) => {
+                // The fixed unsharp filter cannot change strength at runtime. Interpolate
+                // between the original and its 5x5 binomial low-pass in frame time.
+                let a = amount(1., "T");
+                filters += &format!(
+                    ",split[base{id}][soft{id}];[soft{id}]unsharp=5:5:-1[low{id}];[base{id}][low{id}]blend=all_expr='A+(A-B)*({a})'"
+                );
+            }
             "sharpen" => filters += &format!(",unsharp=5:5:{}", p("amount", 1.)),
-            "vignette" => filters += &format!(",vignette=angle={}", p("amount", 0.5)),
+            "vignette" => filters += &format!(",vignette=angle='{}':eval=frame", amount(0.5, "t")),
             "stabilize" => filters += ",deshake",
             "lut" => {
                 let file = format!("{id}.cube");
                 fs::copy(s.resolve(&e.file), dir.join(&file))?;
-                let a = p("amount", 1.).clamp(0., 1.);
+                let a = format!("clip({},0,1)", amount(1., "T"));
                 filters += &format!(
                     ",split[base{id}][lut{id}];[lut{id}]lut3d=file={file}[graded{id}];[base{id}][graded{id}]blend=all_expr='A*(1-{a})+B*{a}'"
                 )
             }
             "curves" => {
-                let mut curves = vec![];
-                for ch in ["r", "g", "b"] {
-                    curves.push(format!(
-                        "{ch}='0/0 0.25/{} 0.5/{} 0.75/{} 1/1'",
-                        p(&format!("{ch}25"), 0.25),
-                        p(&format!("{ch}50"), 0.5),
-                        p(&format!("{ch}75"), 0.75)
-                    ))
+                let name = format!("curves@{id}");
+                let channels = |frame| {
+                    ["r", "g", "b"]
+                        .into_iter()
+                        .map(|ch| {
+                            let v = |pos| {
+                                at(&format!("{ch}{pos}"), pos as f64 / 100., frame).clamp(0., 1.)
+                            };
+                            (
+                                ch.to_string(),
+                                format!("0/0 0.25/{} 0.5/{} 0.75/{} 1/1", v(25), v(50), v(75)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                if !e.keys.is_empty() {
+                    filters += &schedule(dir, &name, len, fps, channels)?
                 }
-                filters += &format!(",curves={}", curves.join(":"))
+                let opts = channels(0)
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}='{v}'"))
+                    .collect::<Vec<_>>()
+                    .join(":");
+                filters += &format!(",{name}={opts}");
             }
             "grade" => {
                 let balance = |f| {
@@ -253,6 +309,7 @@ fn graph(
             let pos = |k: &str, default| expr(x, k, default, offset - (start - o.start), fps, "t");
             let param = |k: &str, default| x.at(k, offset as f64, default);
             let mut f: String;
+            let mut crop_aspect = None;
             if sound || t.kind == "video" {
                 let m = p.asset(&x.media)?;
                 let path = s.locate(m, o.preview)?;
@@ -316,14 +373,34 @@ fn graph(
                         exp("gain", 0.),
                         t.gain
                     );
-                    for e in x.effects.iter().filter(|e| !e.off) {
-                        let amount = e.params.get("amount").copied().unwrap_or(0.);
+                    for (i, e) in x.effects.iter().enumerate().filter(|(_, e)| !e.off) {
                         match e.kind.as_str() {
                             "eq" => {
+                                let name = format!("equalizer@audio{n}_{i}");
+                                let values = |frame: i64| {
+                                    let at = |key: &str, d: f64| {
+                                        sample(
+                                            e.keys.get(key).map_or(&[], Vec::as_slice),
+                                            (offset + frame) as f64,
+                                            *e.params.get(key).unwrap_or(&d),
+                                        )
+                                    };
+                                    vec![
+                                        (
+                                            "frequency",
+                                            at("hz", 1000.).clamp(1., o.rate as f64 / 2. - 1.),
+                                        ),
+                                        ("gain", at("amount", 0.)),
+                                    ]
+                                };
+                                if !e.keys.is_empty() {
+                                    f += &commands(dir, &name, clip.len, fps, values)?;
+                                }
+                                let init = values(0);
                                 f += &format!(
-                                    ",equalizer=f={}:width_type=o:w=1:g={amount}",
-                                    e.params.get("hz").unwrap_or(&1000.)
-                                )
+                                    ",{name}=f={}:width_type=o:w=1:g={}",
+                                    init[0].1, init[1].1
+                                );
                             }
                             "compress" => f += ",acompressor=threshold=0.125:ratio=4",
                             "limit" => f += ",alimiter=limit=0.95:latency=1",
@@ -384,7 +461,6 @@ fn graph(
                     }
                 }
                 if m.spherical {
-                    let name = format!("v360@cam{n}");
                     let values = |i: i64| {
                         let a = |k, d| x.at(k, (offset + i) as f64, d);
                         let hf = (a("fov", 90.) / a("zoom", 1.).max(0.1)).clamp(1., 179.);
@@ -400,36 +476,77 @@ fn graph(
                             ("v_fov", vf),
                         ]
                     };
-                    if ["yaw", "pitch", "roll", "fov", "zoom"]
-                        .iter()
-                        .any(|k| x.keys.contains_key(*k))
-                    {
-                        f += &commands(dir, &name, clip.len, fps, values)?
-                    }
-                    f += &format!(
-                        ",{name}=input=e:output={}:w={w}:h={h}",
-                        if param("perspective", 0.) > 0. {
+                    let projection = |kind: &str| -> Result<String> {
+                        let name = format!("v360@cam{n}_{kind}");
+                        let mut chain = String::new();
+                        if ["yaw", "pitch", "roll", "fov", "zoom"]
+                            .iter()
+                            .any(|k| x.keys.contains_key(*k))
+                        {
+                            chain += &commands(dir, &name, clip.len, fps, values)?;
+                        }
+                        chain += &format!(",{name}=input=e:output={kind}:w={w}:h={h}");
+                        for (k, v) in values(0) {
+                            chain += &format!(":{k}={v}")
+                        }
+                        Ok(chain)
+                    };
+                    if x.keys.get("perspective").is_some_and(|keys| keys.len() > 1) {
+                        let flat = projection("flat")?;
+                        let stereo = projection("sg")?;
+                        let switch = expr(x, "perspective", 0., offset, fps, "T");
+                        f += &format!(
+                            ",split[rect{n}][sphere{n}];[rect{n}]null{flat}[flat{n}];[sphere{n}]null{stereo}[sg{n}];[flat{n}][sg{n}]blend=all_expr='if(gt({switch},0),B,A)'"
+                        );
+                    } else {
+                        f += &projection(if param("perspective", 0.) > 0. {
                             "sg"
                         } else {
                             "flat"
-                        }
-                    );
-                    for (k, v) in values(0) {
-                        f += &format!(":{k}={v}")
+                        })?
                     }
                 }
-                let [l, r, u, b] =
-                    ["left", "right", "top", "bottom"].map(|k| param(k, 0.).clamp(0., 0.49));
-                f += &format!(
-                    ",crop=iw*{}:ih*{}:iw*{l}:ih*{u},scale={w}:{h}:force_original_aspect_ratio=decrease,format=gbrap16le",
-                    1. - l - r,
-                    1. - u - b
-                );
-                if param("flip_x", 0.) > 0. {
-                    f += ",hflip"
+                let margins = ["left", "right", "top", "bottom"];
+                if margins
+                    .iter()
+                    .any(|k| x.keys.get(*k).is_some_and(|keys| keys.len() > 1))
+                {
+                    // A changing crop filter can deadlock the scaler on Windows. Map the
+                    // source rectangle onto a constant frame and fit after grading.
+                    let [l, r, u, b] = margins
+                        .map(|k| format!("clip({},0,0.49)", expr(x, k, 0., offset, 1., "in")));
+                    f += &format!(
+                        ",perspective=x0='W*{l}':y0='H*{u}':x1='W*(1-{r})':y1='H*{u}':x2='W*{l}':y2='H*(1-{b})':x3='W*(1-{r})':y3='H*(1-{b})':eval=frame,scale={w}:{h},setsar=1,format=gbrap16le"
+                    );
+                    let [l, r, u, b] = margins.map(|k| format!("clip({},0,0.49)", exp(k, 0.)));
+                    let rotation = m.metadata["streams"]
+                        .as_array()
+                        .and_then(|streams| streams.iter().find(|v| v["codec_type"] == "video"))
+                        .and_then(|v| v["side_data_list"].as_array())
+                        .and_then(|s| s.iter().find_map(|v| v["rotation"].as_i64()))
+                        .unwrap_or(0);
+                    let aspect = if m.spherical {
+                        w as f64 / h as f64
+                    } else if rotation.rem_euclid(180) == 90 {
+                        m.height as f64 / m.width as f64
+                    } else {
+                        m.width as f64 / m.height.max(1) as f64
+                    };
+                    crop_aspect = Some(format!("({aspect}*(1-{l}-{r})/(1-{u}-{b}))"));
+                } else {
+                    let [l, r, u, b] = margins.map(|k| param(k, 0.).clamp(0., 0.49));
+                    f += &format!(
+                        ",crop=iw*{}:ih*{}:iw*{l}:ih*{u},scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1,format=gbrap16le",
+                        1. - l - r,
+                        1. - u - b
+                    );
                 }
-                if param("flip_y", 0.) > 0. {
-                    f += ",vflip"
+                for (key, filter) in [("flip_x", "hflip"), ("flip_y", "vflip")] {
+                    if x.keys.contains_key(key) {
+                        f += &format!(",{filter}=enable='gt({},0)'", exp(key, 0.))
+                    } else if param(key, 0.) > 0. {
+                        f += &format!(",{filter}")
+                    }
                 }
             } else if t.kind == "title" {
                 let name = format!("title{n}.txt");
@@ -446,17 +563,37 @@ fn graph(
                     _ => "(w-text_w)/2",
                 };
                 let size = h as f64 / p.settings.height as f64;
-                f = format!(
-                    "color=black@0:s={w}x{h}:r={fps}:d={d},format=rgba,drawtext=textfile={name}:expansion=none:font='{}{}{}':fontsize={}:fontcolor=0x{}:x={align}:y=(h-text_h)/2:borderw={}:shadowx={}:shadowy={}",
+                let target = format!("drawtext@title{n}");
+                let typography = |i: i64| {
+                    let px = |key, d| x.at(key, (offset + i) as f64, d) * size;
+                    let shadow = px("shadow", 0.).round().to_string();
+                    vec![
+                        ("fontsize".into(), px("size", 80.).max(1.).to_string()),
+                        (
+                            "borderw".into(),
+                            px("outline", 0.).round().max(0.).to_string(),
+                        ),
+                        ("shadowx".into(), shadow.clone()),
+                        ("shadowy".into(), shadow),
+                    ]
+                };
+                f = format!("color=black@0:s={w}x{h}:r={fps}:d={d},format=rgba");
+                if ["size", "outline", "shadow"]
+                    .iter()
+                    .any(|k| x.keys.contains_key(*k))
+                {
+                    f += &schedule(dir, &target, clip.len, fps, typography)?
+                }
+                f += &format!(
+                    ",{target}=textfile={name}:expansion=none:font='{}{}{}':fontcolor=0x{}:x={align}:y=(h-text_h)/2",
                     x.font,
                     if x.bold { " Bold" } else { "" },
                     if x.italic { " Italic" } else { "" },
-                    param("size", 80.) * size,
-                    color(&x.color)?,
-                    param("outline", 0.) * size,
-                    param("shadow", 0.) * size,
-                    param("shadow", 0.) * size
+                    color(&x.color)?
                 );
+                for (k, v) in typography(0) {
+                    f += &format!(":{k}={v}")
+                }
                 if !x.background.is_empty() {
                     f += &format!(":box=1:boxcolor=0x{}:boxborderw=10", color(&x.background)?)
                 }
@@ -473,7 +610,12 @@ fn graph(
                     ",format=gbrap16le,split[coverage{n}][pixels{n}];[coverage{n}]alphaextract,format=gray[alpha{n}];[pixels{n}]null{chain},format=rgb24[processed{n}];[processed{n}][alpha{n}]alphamerge,format=rgba"
                 );
             }
-            if param("scale", 1.) != 1. || x.keys.contains_key("scale") {
+            if let Some(aspect) = crop_aspect {
+                let z = exp("scale", 1.);
+                f += &format!(
+                    ",scale=w='max(2,min(iw,ih*{aspect})*({z}))':h='max(2,min(ih,iw/{aspect})*({z}))':eval=frame,setsar=1"
+                );
+            } else if param("scale", 1.) != 1. || x.keys.contains_key("scale") {
                 let z = exp("scale", 1.);
                 f += &format!(",scale=w='max(2,iw*({z}))':h='max(2,ih*({z}))':eval=frame")
             }
@@ -821,15 +963,7 @@ pub struct Frames {
     pub first: i64,
     pub count: usize,
 }
-pub fn frames(
-    s: &Store,
-    p: &Project,
-    start: i64,
-    count: i64,
-    width: u32,
-    proxy: bool,
-    cancel: &Cancel,
-) -> Result<Frames> {
+pub fn preview_size(p: &Project, width: u32) -> [u32; 2] {
     let width = width.min(
         ((1280.0 * p.settings.width as f64 / p.settings.height as f64 / 2.).round() as u32 * 2)
             .max(16),
@@ -838,6 +972,19 @@ pub fn frames(
         as u32
         * 2)
     .max(16);
+    [width, height]
+}
+pub fn frames(
+    s: &Store,
+    p: &Project,
+    start: i64,
+    count: i64,
+    width: u32,
+    proxy: bool,
+    audio: bool,
+    cancel: &Cancel,
+) -> Result<Frames> {
+    let [width, height] = preview_size(p, width);
     let o = normalize(
         p,
         Output {
@@ -853,15 +1000,8 @@ pub fn frames(
     let dir = tmp.path();
     let mut c = ff();
     c.current_dir(dir).args(["-filter_complex_threads", "2"]);
-    graph(
-        s,
-        p,
-        &o,
-        dir,
-        &mut c,
-        if count == 1 { "png" } else { "both" },
-    )?;
-    if count > 1 {
+    graph(s, p, &o, dir, &mut c, if audio { "both" } else { "png" })?;
+    if audio {
         c.args([
             "-map", "[v]", "-pix_fmt", "rgb24", "-f", "rawvideo", "v.raw", "-map", "[a]", "-ac",
             "2", "-ar", "48000", "-f", "f32le", "a.raw",
@@ -871,7 +1011,7 @@ pub fn frames(
     }
     run(&mut c, cancel)?;
     let rgb = fs::read(dir.join("v.raw"))?;
-    let samples = if count == 1 {
+    let samples = if !audio {
         vec![]
     } else {
         fs::read(dir.join("a.raw"))?
@@ -889,4 +1029,123 @@ pub fn frames(
         first: start,
         count,
     })
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn key_commands_survive_seek_and_are_accepted_by_ffmpeg() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let s = Store::new(dir.path().join("animation.ado"))?;
+        let cancel = Default::default();
+        let path = dir.path().join("media.mp4");
+        run(
+            ff().args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=160x80:r=30:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=1",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&path),
+            &cancel,
+        )?;
+        let mut m = probe(&s, &path)?;
+        m.spherical = true;
+        let project = crate::api::source(&s.create()?, &m)?;
+        let (audio, video) = (&project.clips[0].id, &project.clips[1].id);
+        let keys = |a: f64, b: f64| json!([{"frame":0,"value":a},{"frame":20,"value":b}]);
+        fs::write(
+            dir.path().join("identity.cube"),
+            "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+        )?;
+        let p=project.apply(&[
+            json!({"op":"clip","id":audio,"value":{"effects":[{"kind":"eq","keys":{"hz":keys(800.,1000.),"amount":keys(0.,3.)}}]}}),
+            json!({"op":"clip","id":video,"value":{
+                "keys":{"left":keys(0.,0.2),"bottom":keys(0.,0.2),"yaw":keys(0.,20.),"flip_y":keys(-1.,1.),"perspective":keys(-1.,1.)},
+                "effects":[
+                    {"kind":"curves","keys":{"r50":keys(0.4,0.6)}},
+                    {"kind":"grade","keys":{"hue":keys(0.,20.),"vibrance":keys(0.,0.5)}},
+                    {"kind":"vignette","keys":{"amount":keys(0.,0.8)}},
+                    {"kind":"sharpen","keys":{"amount":keys(0.,1.)}},
+                    {"kind":"lut","file":"identity.cube","keys":{"amount":keys(0.,1.)}}
+                ]
+            }}),
+            json!({"op":"place","value":{"track":"T1","len":30,"text":"Road","keys":{"shadow":keys(0.,24.),"size":keys(60.,120.),"outline":keys(0.,30.)}}})
+        ])?;
+        let mut c = ff();
+        let o = Output {
+            start: 6,
+            end: 18,
+            width: 160,
+            height: 90,
+            fps: 30.,
+            ..Default::default()
+        };
+        c.current_dir(dir.path())
+            .args(["-loglevel", "verbose", "-filter_complex_threads", "1"]);
+        graph(&s, &p, &o, dir.path(), &mut c, "mp4")?;
+        let graph = fs::read_to_string(dir.path().join("graph.txt"))?;
+        assert!(graph.contains("perspective=x0=") && graph.contains("in*1+(6)"));
+        let yaw = fs::read_to_string(dir.path().join("v360@cam1_flat.cmd"))?;
+        assert_eq!(yaw.lines().count(), 11);
+        assert!(yaw.lines().next().unwrap().contains("yaw '7.0000000000'"));
+        let trace = dir.path().join("commands.log");
+        let mut child = c
+            .args(["-f", "null", "-"])
+            .stderr(fs::File::create(&trace)?)
+            .spawn()?;
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if start.elapsed().as_secs() > 10 {
+                let _ = child.kill();
+                break child.wait()?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let logs = fs::read_to_string(trace)?;
+        let errors: Vec<_> = logs
+            .lines()
+            .filter(|line| {
+                !line.contains("Error number 0")
+                    && (line.contains("Error")
+                        || line.contains("Invalid")
+                        || line.contains("Command reply") && !line.contains("Success"))
+            })
+            .take(12)
+            .collect();
+        assert!(
+            status.success() && errors.is_empty(),
+            "{errors:?}\n{}",
+            logs.lines().rev().take(12).collect::<Vec<_>>().join("\n")
+        );
+        for target in [
+            "equalizer@",
+            "drawtext@",
+            "curves@",
+            "v360@",
+            "vibrance@",
+            "hue@",
+        ] {
+            assert!(
+                logs.lines()
+                    .any(|l| l.contains("Processing command") && l.contains(target)),
+                "no timed command for {target}"
+            );
+        }
+        Ok(())
+    }
 }
