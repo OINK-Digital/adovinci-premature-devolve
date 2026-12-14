@@ -6,6 +6,7 @@ impl Editor {
         }
     }
     fn select(&mut self, c: &Clip, multi: bool) {
+        self.isolated = false;
         if !multi {
             self.selected.clear()
         }
@@ -36,12 +37,37 @@ impl Editor {
             return;
         }
         let play = self.player.frame;
+        let together = self.linked && !self.isolated;
+        let action = if action == "link toggle" {
+            if self.selected.iter().any(|id| {
+                self.p
+                    .index(id)
+                    .is_ok_and(|i| !self.p.clips[i].link.is_empty())
+            }) {
+                "unlink"
+            } else {
+                "link"
+            }
+        } else {
+            action
+        };
+        if action == "link" && self.selected.len() < 2 {
+            self.status = "Select two or more clips to link".into();
+            return;
+        }
+        if action == "link" {
+            self.linked = true;
+            self.isolated = false
+        }
         if matches!(action, "previous" | "next") {
-            match self.p.ripple_to(&self.track, play, action == "previous") {
+            match self
+                .p
+                .linked_ripple(&self.track, play, action == "previous", together)
+            {
                 Err(e) => self.status = e.to_string(),
                 Ok((op, at)) => {
                     let old = self.p.revision;
-                    self.change("apply", vec![op]);
+                    self.change("apply", op);
                     if old != self.p.revision {
                         self.player.seek(at);
                         self.selected.clear()
@@ -61,14 +87,16 @@ impl Editor {
                 .find(|c| self.selected.contains(&c.id))
                 .or_else(|| self.p.clips.iter().rev().find(active))
             {
-                let right = uid();
-                self.change(
-                    "apply",
-                    vec![json!({"op":"split","id":c.id,"frame":play,"new_id":right})],
-                );
-                if self.p.index(&right).is_ok() {
-                    self.selected = vec![right];
-                    self.player.seek(play)
+                match self.p.linked_split(c, play, together) {
+                    Ok((ops, ids)) => {
+                        let old = self.p.revision;
+                        self.change("apply", ops);
+                        if old != self.p.revision {
+                            self.selected = ids;
+                            self.player.seek(play)
+                        }
+                    }
+                    Err(e) => self.status = e.to_string(),
                 }
             } else {
                 self.status = format!("No clip to split on {}", self.track)
@@ -85,8 +113,54 @@ impl Editor {
             .filter(|c| self.selected.contains(&c.id))
             .cloned()
             .collect();
-        if matches!(action, "delete" | "ripple" | "trim in" | "trim out" | "cut") {
-            clips.retain(|c| c.track == self.track);
+        if (together && matches!(action, "cut" | "delete" | "ripple" | "duplicate" | "copy"))
+            || action == "unlink"
+        {
+            let links: std::collections::HashSet<_> = clips
+                .iter()
+                .filter(|c| !c.link.is_empty())
+                .map(|c| c.link.clone())
+                .collect();
+            clips = self
+                .p
+                .clips
+                .iter()
+                .filter(|c| self.selected.contains(&c.id) || links.contains(&c.link))
+                .cloned()
+                .collect();
+        }
+        if action == "ripple" && !clips.is_empty() {
+            match self.p.ripple_selection(&clips, together) {
+                Ok(ops) => {
+                    let old = self.p.revision;
+                    self.change("apply", ops);
+                    if old != self.p.revision {
+                        self.selected.clear();
+                        self.player
+                            .seek(clips.iter().map(|c| c.start).min().unwrap())
+                    }
+                }
+                Err(e) => self.status = e.to_string(),
+            }
+            return;
+        }
+        if matches!(action, "trim in" | "trim out") {
+            if let Some(c) = clips
+                .iter()
+                .find(|c| c.track == self.track && c.start < play && play < c.end())
+            {
+                let left = action == "trim in";
+                match self.p.linked_resize(
+                    c,
+                    left,
+                    play - if left { c.start } else { c.end() },
+                    together,
+                ) {
+                    Ok(ops) => self.change("apply", ops),
+                    Err(e) => self.status = e.to_string(),
+                }
+            }
+            return;
         }
         if action == "cut" && !clips.is_empty() {
             self.clipboard = clips.clone()
@@ -108,10 +182,10 @@ impl Editor {
                 && !edge.clone().any(|c| c.start <= play && c.end() > play)
             {
                 let old = self.p.revision;
-                self.change(
-                    "apply",
-                    vec![json!({"op":"extract","track":self.track,"start":a,"end":b})],
-                );
+                match self.p.gap_extract(&self.track, a, b, together) {
+                    Ok(ops) => self.change("apply", ops),
+                    Err(e) => self.status = e.to_string(),
+                }
                 if self.p.revision != old {
                     self.player.seek(a)
                 }
@@ -186,7 +260,14 @@ impl Editor {
             ctx.input(|i| {
                 if matches!(
                     key,
-                    Key::Q | Key::W | Key::Delete | Key::Backspace | Key::X | Key::K | Key::B
+                    Key::Q
+                        | Key::W
+                        | Key::Delete
+                        | Key::Backspace
+                        | Key::X
+                        | Key::K
+                        | Key::B
+                        | Key::L
                 ) {
                     i.events.iter().any(
                         |e| matches!(e,Event::Key{key:k,pressed:true,repeat:false,..} if *k==key),
@@ -198,6 +279,9 @@ impl Editor {
         };
         let mods = ctx.input(|i| i.modifiers);
         if mods.command {
+            if pressed(Key::L) {
+                self.cut("link toggle")
+            }
             if pressed(Key::Z) {
                 self.change(if mods.shift { "redo" } else { "undo" }, vec![])
             }
@@ -230,6 +314,7 @@ impl Editor {
         let f = self.player.frame;
         if pressed(Key::Escape) {
             self.drag = None;
+            self.box_select = None;
             self.selected.clear()
         }
         if pressed(Key::ArrowUp) || pressed(Key::ArrowDown) {
@@ -317,7 +402,7 @@ impl Editor {
         let result = self
             .p
             .asset(id)
-            .and_then(|m| self.p.place(m, track, start, &self.mode, self.linked));
+            .and_then(|m| self.p.place(m, track, start, &self.mode, !self.silent));
         match result {
             Ok(ops) => {
                 let id = ops.last().unwrap()["value"]["id"]
@@ -423,9 +508,35 @@ impl Editor {
             });
             ui.toggle_value(&mut self.snap, "Snap")
                 .on_hover_text("S   •   Hold Shift while dragging to bypass snapping");
-            ui.toggle_value(&mut self.linked, "Link").on_hover_text(
-                "Move linked clips together. Edges, cuts and ripple edits stay on the target.",
-            );
+            if ui
+                .toggle_value(&mut self.linked, "Linked selection")
+                .on_hover_text(
+                    "Ctrl / Cmd + L links or unlinks the selection. Alt isolates one clip.",
+                )
+                .changed()
+            {
+                self.selected.clear();
+                self.isolated = false
+            }
+            ui.toggle_value(&mut self.silent, "Silent drop")
+                .on_hover_text("Add picture only, without source audio");
+            if !self.selected.is_empty() {
+                let lanes: std::collections::BTreeSet<_> = self
+                    .p
+                    .clips
+                    .iter()
+                    .filter(|c| self.selected.contains(&c.id))
+                    .map(|c| c.track.as_str())
+                    .collect();
+                ui.colored_label(
+                    MINT,
+                    format!(
+                        "{} selected · {}",
+                        self.selected.len(),
+                        lanes.into_iter().collect::<Vec<_>>().join(" + ")
+                    ),
+                );
+            }
             ui.add(
                 Slider::new(&mut self.zoom, 0.005..=80.)
                     .logarithmic(true)
@@ -651,8 +762,23 @@ impl Editor {
                 let bg = ui.interact(
                     row.intersect(clip_rect),
                     Id::new(("lane", &t.id)),
-                    Sense::click(),
+                    Sense::click_and_drag(),
                 );
+                if bg.drag_started_by(PointerButton::Primary)
+                    && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                {
+                    self.sequence();
+                    self.track = t.id.clone();
+                    self.isolated = ui.input(|i| i.modifiers.alt);
+                    self.box_select = Some((
+                        origin - all.min.to_vec2(),
+                        if ui.input(|i| i.modifiers.shift || i.modifiers.command) {
+                            self.selected.clone()
+                        } else {
+                            vec![]
+                        },
+                    ));
+                }
                 if bg.clicked() {
                     self.track = t.id.clone();
                     self.selected.clear();
@@ -742,7 +868,22 @@ impl Editor {
                         },
                         |m| m.name.as_str(),
                     );
-                    if t.kind != "audio" || r.height() > 37. {
+                    let delta = self.p.sync_delta(c).unwrap_or(0);
+                    let name = if delta != 0 {
+                        format!("SYNC {delta:+}f  {name}")
+                    } else if !c.link.is_empty() {
+                        format!("[L]  {name}")
+                    } else {
+                        name.into()
+                    };
+                    if delta != 0 {
+                        paint.rect_filled(
+                            Rect::from_min_size(r.min, vec2(r.width(), 17.)),
+                            0.,
+                            Color32::from_rgb(170, 53, 37),
+                        );
+                    }
+                    if t.kind != "audio" || r.height() > 37. || delta != 0 {
                         paint.rect_filled(
                             Rect::from_min_size(r.min, vec2(r.width(), 17.)),
                             0.,
@@ -890,9 +1031,38 @@ impl Editor {
                     if header.height()>48.{ui.small(RichText::new(format!("{}   {}",t.kind.to_uppercase(),if t.locked{"LOCKED"}else if active{"TARGET"}else{""})).color(DIM));}
                 });
             }
+            if let Some((anchor, base)) = &self.box_select
+                && let Some(pt) = pointer
+            {
+                let rect = Rect::from_two_pos(*anchor + all.min.to_vec2(), pt);
+                let mut ids = base.clone();
+                for (lane, row) in &rows {
+                    if !row.intersects(rect) {
+                        continue;
+                    }
+                    for c in self.p.clips.iter().filter(|c| {
+                        c.track == lane.id
+                            && x_at(c.start) <= rect.right()
+                            && x_at(c.end()) >= rect.left()
+                    }) {
+                        for member in self.p.partners(c, self.linked && !self.isolated) {
+                            if !ids.contains(&member.id) {
+                                ids.push(member.id.clone())
+                            }
+                        }
+                    }
+                }
+                painter.rect_filled(rect, 1., MINT.gamma_multiply(0.14));
+                painter.rect_stroke(rect, 1., Stroke::new(1_f32, MINT), StrokeKind::Inside);
+                self.selected = ids;
+            }
+            if released || !ui.input(|i| i.pointer.primary_down()) {
+                self.box_select = None
+            }
             if let Some((c, multi)) = selection.take() {
                 self.select(&c, multi);
                 if ui.input(|i| i.modifiers.alt) {
+                    self.isolated = true;
                     self.selected = vec![c.id]
                 }
             }
@@ -967,7 +1137,7 @@ impl Editor {
                         (raw + delta).max(0)
                     };
                     guide = if self.mode == "append" { Some(at) } else { g };
-                    let plans = self.p.place(m, &target.id, at, &self.mode, self.linked);
+                    let plans = self.p.place(m, &target.id, at, &self.mode, !self.silent);
                     let valid = plans.is_ok()
                         && !target.locked
                         && match target.kind.as_str() {
@@ -1000,17 +1170,36 @@ impl Editor {
                         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                         let before = drag.mode == Part::In;
                         let original = if before { c.start } else { c.end() };
-                        let (lo, hi) = self.p.edge_bounds(c, before);
+                        let together = self.linked && !self.isolated;
+                        let members = self.p.partners(c, together);
+                        let (mut lo, mut hi) = self.p.edge_bounds(c, before);
+                        for x in &members {
+                            let (a, b) = self.p.edge_bounds(x, before);
+                            let diff = original - if before { x.start } else { x.end() };
+                            lo = lo.max(a + diff);
+                            hi = hi.min(b + diff);
+                        }
                         let raw = original + delta;
                         let (snap, g) =
                             self.snap_delta(&[raw], std::slice::from_ref(&c.id), bypass);
                         let at = (raw + snap).clamp(lo, hi);
                         guide = g.filter(|&v| v == at);
                         let (a, b) = if before { (at, c.end()) } else { (c.start, at) };
-                        ghost(&c.track, a, b, true);
+                        for x in &members {
+                            let valid = self.p.track(&x.track).is_ok_and(|t| !t.locked);
+                            ghost(
+                                &x.track,
+                                x.start + a - c.start,
+                                x.end() + b - c.end(),
+                                valid,
+                            )
+                        }
                         painter.vline(x_at(at), clip_rect.y_range(), Stroke::new(1_f32, MINT));
                         if released && at != original {
-                            ops.push(json!({"op":"resize","id":c.id,"start":a,"end":b}))
+                            match self.p.linked_resize(c, before, at - original, together) {
+                                Ok(batch) => ops.extend(batch),
+                                Err(e) => self.status = e.to_string(),
+                            }
                         }
                     } else if let Some((target, _)) = lane {
                         let moving: Vec<_> = self
@@ -1078,7 +1267,12 @@ impl Editor {
         }
         if let Some(f) = seek {
             self.sequence();
-            self.player.seek(f)
+            if ruler.dragged() || ruler.is_pointer_button_down_on() {
+                self.player
+                    .scrub_to(ui.ctx(), self.store.as_ref().unwrap(), &self.p, f);
+            } else {
+                self.player.seek(f)
+            }
         }
         if !ops.is_empty() {
             let old = self.p.revision;

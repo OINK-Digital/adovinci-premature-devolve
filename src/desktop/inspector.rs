@@ -114,6 +114,16 @@ impl Editor {
         let mut c = orig.clone();
         let kind = &self.p.track(&c.track).unwrap().kind;
         let audio = kind == "audio";
+        if let Some(delta) = self.p.sync_delta(&c).filter(|v| *v != 0) {
+            ui.colored_label(CORAL, format!("Audio offset {delta:+} frames"));
+            if ui.button("Resync audio to picture").clicked() {
+                match self.p.resync(&c) {
+                    Ok(op) => self.edit(op),
+                    Err(e) => self.status = e.to_string(),
+                }
+                return;
+            }
+        }
         label(ui, "CLIP CONTROLS");
         ui.strong(
             self.p
@@ -419,6 +429,7 @@ impl Editor {
                     .max(1.) as i64
             }
             if self.linked
+                && !self.isolated
                 && !c.link.is_empty()
                 && (c.start, c.len, c.source, c.speed)
                     != (orig.start, orig.len, orig.source, orig.speed)
@@ -429,7 +440,7 @@ impl Editor {
                     .iter()
                     .filter(|x| x.id != c.id && x.link == c.link)
                 {
-                    ops.push(json!({"op":"clip","id":other.id,"value":{"start":c.start,"len":c.len,"source":c.source,"speed":c.speed}}))
+                    ops.push(json!({"op":"clip","id":other.id,"value":{"start":other.start+c.start-orig.start,"len":other.len+c.len-orig.len,"source":other.source+c.source-orig.source,"speed":if c.speed==orig.speed{other.speed}else{c.speed}}}))
                 }
             }
             let mut value = json!(c);

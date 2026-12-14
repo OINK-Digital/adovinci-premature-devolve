@@ -139,10 +139,10 @@ impl Editor {
                     ui.colored_label(CORAL, format!("{pending} sources need transcription"));
                     if ui.button("Queue transcription").clicked() {
                         for id in data.missing.iter().chain(&data.invalid) {
-                            if !self
+                            if !self.speech_running(id) && !self
                                 .jobs
                                 .iter()
-                                .any(|j| matches!(j,Task::Process(m,k) if m==id && k=="Transcribe"))
+                                .any(|j| matches!(j,Task::Process(m,k) if m==id && (k=="Transcribe"||k=="Auto speech")))
                             {
                                 self.jobs
                                     .push_back(Task::Process(id.clone(), "Transcribe".into()))

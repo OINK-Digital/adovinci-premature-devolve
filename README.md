@@ -8,7 +8,7 @@ Launch **dist/AdoVinci/adovinci.exe** on this PC. A console accompanies the desk
 
 1. Create a project in its own folder. Choose resolution and frame rate under Project before adding clips. The default is 1080p30.
 2. Import files or folders using Media or drag them into the workspace. Select an item for metadata, bin, tags, analysis, proxies and clock correction. Double-click for source preview. Sequence returns to the timeline.
-3. Drag onto a track or select a lane and use Add. Place permits overlap, insert opens a gap, overwrite replaces the covered interval and append uses the track end. Link adds the matching sound to the first unlocked audio track. Turn it off for silent B-roll above dialogue.
+3. Drag onto a track or select a lane and use Add. Place permits overlap, insert opens a gap, overwrite replaces the covered interval and append uses the track end. Picture and sound are linked by default. Choose **Silent drop** for silent B-roll.
 4. Select a clip for timing, transitions, effects and keyframes. Position uses fractions of frame size. Click a diamond to add a key at the playhead. Expand the list for timing and easing. Right-click a property name to copy, paste or reset keys. Overlap the next clip with a fade-in for a dissolve. Use corresponding fades on overlapping audio clips.
 5. Default video order is V1, V2, FX, T1 from bottom to top. Place adjustment clips on FX and titles on T1. Use Raise and Lower to reorder tracks. Select a spherical clip and drag the embedded picture to set orientation. Use yaw, pitch, roll and FOV keys for animated views.
 6. Detach opens an independent monitor. Move it to a second display and double-click for full screen. Escape returns to windowed mode. Turn off Detach to embed it again.
@@ -25,9 +25,9 @@ Exports mix audio into temporary 24-bit stereo WAV files independently of video 
 
 ## Timeline editing
 
-Click a clip or its track name to choose the highlighted **TARGET**. Cut, split, edge trims, Q/W and ripple deletion affect only that track, including when other tracks contain linked clips. Independent trims and ripple edits can put linked sound and picture out of sync. Undo restores the previous edit.
+Click a clip or track name to choose the highlighted **TARGET**. Edits include linked partners by default. Shift-click or drag a box from empty space to select several clips. Shift adds to the selection. A ripple closes each selected interval once per affected lane. Closing a gap follows the next linked clip. Locked lanes and conflicting material can block edits. Red frame offsets flag possible sync issues. Select the audio and use the inspector to resync if appropriate.
 
-Drag the fixed ruler to scrub. Drag the overview bar above it to pan horizontally. Use **Fit** to see the sequence. Drag either end of a clip to shorten it or reveal available source material. The adjacent clip limits extension. Drag the middle to move a clip. Watch the outlined destination before releasing. Mint indicates a compatible lane and orange indicates an unavailable lane. Hold Alt while starting the drag to isolate one clip or Shift to bypass snapping. Escape cancels a clip drag. Imported clips use the placement mode in the media panel. Existing clips can overlap for transitions.
+Drag the fixed ruler to scrub. Toggle **Scrub audio** for short snippets in either direction. Hover over the control for frame and cache statistics. Release to seek the exact frame. Drag the overview bar above it to pan horizontally. Use **Fit** to see the sequence. Drag either end of a clip to shorten it or reveal available source material. The adjacent clip limits extension. Drag the middle to move a clip. Watch the outlined destination before releasing. Mint indicates a compatible lane and orange indicates an unavailable lane. Hold Alt while starting the drag to isolate one clip or Shift to bypass snapping. Escape cancels a clip drag. Imported clips use the placement mode in the media panel. Existing clips can overlap for transitions.
 
 The audio display uses positive and negative peaks every 2.5 ms, with quiet details enlarged for visibility. The editor generates missing waveform data in the background. For more room, select the track name and raise **Height** in the inspector.
 
@@ -37,11 +37,12 @@ The audio display uses positive and negative peaks every 2.5 ms, with quiet deta
 | Left / Right, Shift + arrow | Step 1 or 10 frames |
 | Home / End | Start or last frame |
 | I / O, M | Mark a range, add marker |
-| Ctrl K or B | Split at the playhead on the targeted track |
+| Ctrl K or B | Split the target and its linked partners at the playhead |
+| Ctrl L (Cmd L on Mac) | Link selected clips at their current offsets or unlink a pair |
 | Q / W | Remove from the previous edit to the playhead / playhead to the next edit, closing the gap |
 | Up / Down | Jump to the previous / next edit on this track |
 | + / − | Zoom in / out near the playhead |
-| Delete / Shift Delete | Leave a gap / close the gap on this track. Shift Delete inside a gap with no selection closes that gap. |
+| Delete / Shift Delete | Leave a gap / close the gap on affected tracks. Shift Delete inside a gap with no selection closes that gap. |
 | Shift click, Ctrl G / Shift Ctrl G | Multi-select, group / ungroup |
 | Ctrl X / C / V / D | Cut on target / copy / paste / duplicate |
 | S, F | Snap, detached full screen |
@@ -70,7 +71,7 @@ Edits save immediately. Trip.ado contains the current JSON project, Trip.ado.his
 3. Edit Travel.ado and record narration normally. If you import additional files on the road, put them inside the folder before importing so they remain available on return. Close the travel editor and bring the whole folder back.
 4. Open the unchanged original desktop project. Use **Project → Import travel edits** and choose the returned Travel.ado. The editor reconnects known source paths, copies new media, preserves available index files and imports the timeline as one undoable revision. Keep both projects if a conflict is reported. The editor does not merge independent revisions.
 
-**Processing controls** — Pause retains an active FFmpeg proxy encode in memory. Resume continues the same file. Playback automatically suspends proxy output and indexing. Exports wait between segments. Vendor stitching and transcription may finish their current subprocess before pausing. Cancel discards the unfinished output. Closing the application ends the in-memory queue.
+**Processing controls** — Use Pause and Resume at the bottom. Playback and scrubbing take priority over preparation. The editor automatically saves edits and asks about unsaved work on close. Closing or switching projects saves the queue in the project data folder and stops processing. Reopening resumes unfinished jobs. Ordinary long proxies reuse verified 15-second segments, indexing reuses completed analysis blocks and speech reuses completed chunks. The current incomplete section can repeat. External stitching, exports and transfers can restart their current job.
 
 ## Insta360 and transcription
 
@@ -81,6 +82,7 @@ For Windows calibration obtain the [Media SDK](https://www.insta360.com/sdk/appl
 Without the SDK, Draft 360 attempts a geometric dual-fisheye projection. Expect orientation, seam and stabilisation errors. Final export requires a separate full-quality sphere. On Mac, edit a prepared proxy and reconnect the full sphere on Windows.
 
 ### Find spoken lines and cover them with B-roll
+New imports with sound queue local transcription after media preparation when **Transcribe new recordings locally** is enabled. For an older project, open **Dialogue → Sources → Queue transcription** once. This queues missing or invalid transcripts and reuses existing proxies. Opening the project alone does not start a batch.
 
 1. Install the optional local engine once. On Windows run `powershell -File .\scripts\install-transcription.ps1`. On macOS run `bash scripts/install-transcription-macos.sh` from the checkout with Homebrew available. Setup downloads [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases/tag/v1.9.2) and an [English model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.en.bin). The Mac script uses the Homebrew version. Audio stays on the computer.
 2. Choose **Dialogue → Sources** to search all recordings or **Timeline** to search audible edits. Queue transcription for missing recordings, or use **Transcribe** on one library item. Choose an audio track to isolate the narration. Refresh after an external transcription.

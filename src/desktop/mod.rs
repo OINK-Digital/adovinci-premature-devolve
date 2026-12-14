@@ -47,19 +47,7 @@ fn tc(frame: i64, fps: f64) -> String {
         frame - (secs as f64 * fps).round() as i64
     )
 }
-#[derive(Clone)]
-enum Task {
-    Transfer {
-        pack: bool,
-        revision: u64,
-        path: PathBuf,
-    },
-    Scan(Vec<PathBuf>),
-    Import(PathBuf),
-    Process(String, String),
-    Measure(Output, u64),
-    Export(Output, PathBuf, u64),
-}
+use adovinci::processing::{Queue, Task};
 enum Msg {
     Scanned(Vec<PathBuf>),
     Added(Media),
@@ -70,6 +58,8 @@ enum Msg {
     Error(String),
 }
 struct Job {
+    task: Task,
+    worker: Option<thread::JoinHandle<()>>,
     rx: mpsc::Receiver<Msg>,
     cancel: Cancel,
     background: bool,
@@ -80,7 +70,10 @@ struct Job {
 }
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancel.cancel()
+        self.cancel.cancel();
+        if let Some(t) = self.worker.take() {
+            let _ = t.join();
+        }
     }
 }
 #[derive(Default)]
@@ -125,9 +118,16 @@ pub struct Editor {
     scroll_x: Option<f32>,
     snap: bool,
     linked: bool,
+    isolated: bool,
+    silent: bool,
+    box_select: Option<(Pos2, Vec<String>)>,
     mode: String,
     dialogue: dialogue::Dialogue,
     jobs: VecDeque<Task>,
+    finished: std::collections::BTreeMap<String, String>,
+    last_queue: Option<(usize, usize, Option<Instant>)>,
+    queued_hash: Option<blake3::Hash>,
+    pending_save: Option<(u64, Vec<Value>)>,
     job: Option<Job>,
     paused: bool,
     dialog: String,
@@ -185,9 +185,16 @@ impl Editor {
             scroll_x: Some(0.),
             snap: true,
             linked: true,
+            isolated: false,
+            silent: false,
+            box_select: None,
             mode: "place".into(),
             dialogue: Default::default(),
             jobs: VecDeque::new(),
+            finished: Default::default(),
+            last_queue: None,
+            queued_hash: None,
+            pending_save: None,
             job: None,
             paused: false,
             dialog: String::new(),
@@ -210,6 +217,9 @@ impl Editor {
         e
     }
     fn open(&mut self, path: PathBuf, new: bool) {
+        if !self.leave() {
+            return;
+        }
         self.recovery = None;
         let res = Store::new(&path).and_then(|s| {
             let p = if new { s.create()? } else { s.read()? };
@@ -228,9 +238,25 @@ impl Editor {
             Ok((s, p)) => {
                 self.job = None;
                 self.jobs.clear();
+                self.finished.clear();
+                self.last_queue = None;
+                self.queued_hash = None;
+                let queue = Queue::load(&s, &p);
+                let mut warning = None;
+                match queue {
+                    Ok(q) => {
+                        self.jobs = q.tasks;
+                        self.finished = q.finished;
+                    }
+                    Err(e) => warning = Some(format!("Could not load saved queue: {e:#}")),
+                }
                 self.dialogue = Default::default();
                 self.codex_brief.clear();
                 self.drag = None;
+                self.box_select = None;
+                self.isolated = false;
+                self.linked = true;
+                self.silent = false;
                 self.scroll_x = Some(0.);
                 self.track = p
                     .tracks
@@ -256,7 +282,13 @@ impl Editor {
                 self.modified = fs::metadata(&s.0).and_then(|m| m.modified()).ok();
                 self.store = Some(s);
                 self.p = p;
-                self.status = "Project ready".into();
+                self.status = warning.unwrap_or_else(|| {
+                    if self.jobs.is_empty() {
+                        "Project ready".into()
+                    } else {
+                        format!("Resuming {} jobs", self.jobs.len())
+                    }
+                });
                 self.dialog.clear();
                 self.mark = 0;
             }
@@ -264,6 +296,10 @@ impl Editor {
     }
     fn change(&mut self, action: &str, ops: Vec<Value>) {
         let Some(s) = &self.store else { return };
+        if self.pending_save.is_some() {
+            self.status = "Resolve the unsaved edit before continuing".into();
+            return;
+        }
         match s.change(self.p.revision, action, &ops) {
             Ok(q) => {
                 self.p = q;
@@ -290,7 +326,15 @@ impl Editor {
                 }
                 self.status = format!("Saved   /   Revision {}", self.p.revision)
             }
-            Err(e) => self.status = format!("{e:#}"),
+            Err(e) => {
+                if action == "apply"
+                    && self.p.apply(&ops).is_ok()
+                    && !e.to_string().contains("conflict")
+                {
+                    self.pending_save = Some((self.p.revision, ops))
+                }
+                self.status = format!("{e:#}")
+            }
         }
     }
     fn edit(&mut self, op: Value) {
@@ -326,14 +370,24 @@ impl Editor {
     }
     fn jobs(&mut self, ctx: &Context) {
         if let Some(j) = &mut self.job {
-            j.cancel
-                .pause(self.paused || j.background && self.player.playing);
+            j.cancel.pause(
+                self.paused || j.background && (self.player.playing || self.player.scrubbing()),
+            );
             if j.cancel.progress() > 0. {
                 j.progress = j.cancel.progress()
             }
             match j.rx.try_recv() {
                 Ok(Msg::Progress(v)) => j.progress = v,
                 Ok(msg) => {
+                    if let Task::Process(id, k) = &j.task {
+                        self.finished.insert(
+                            format!("{id}/{}", Task::label(k)),
+                            match &msg {
+                                Msg::Error(e) => format!("Failed • {e}"),
+                                _ => "Finished".into(),
+                            },
+                        );
+                    }
                     if let Some(id) = &j.indexing {
                         self.assets.waves.remove(id);
                     }
@@ -355,7 +409,11 @@ impl Editor {
                                     self.jobs
                                         .push_back(Task::Process(id.clone(), "Proxy".into()))
                                 }
-                                self.jobs.push_back(Task::Process(id, "Index".into()))
+                                self.jobs
+                                    .push_back(Task::Process(id.clone(), "Index".into()));
+                                if self.p.settings.auto_transcribe && m.audio {
+                                    self.jobs.push_back(Task::Process(id, "Auto speech".into()))
+                                }
                             }
                         }
                         Msg::Ready(id, v, hash) => {
@@ -394,7 +452,7 @@ impl Editor {
                 _ => {}
             }
         }
-        if self.job.is_some() || self.paused || self.player.playing {
+        if self.job.is_some() || self.paused || self.player.playing || self.player.scrubbing() {
             return;
         }
         let Some(task) = self.jobs.pop_front() else {
@@ -423,6 +481,8 @@ impl Editor {
         let (tx, rx) = mpsc::channel();
         let cancel = Cancel::default();
         self.job = Some(Job {
+            task: task.clone(),
+            worker: None,
             rx,
             cancel: cancel.clone(),
             background: matches!(&task, Task::Process(_, _) | Task::Measure(..)),
@@ -436,7 +496,7 @@ impl Editor {
         });
         let p = self.p.clone();
         let ctx = ctx.clone();
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let res = (|| -> Result<Msg> {
                 match task {
                     Task::Transfer {
@@ -474,7 +534,7 @@ impl Editor {
                             "Index" => {
                                 analyze(&s, m, &cancel)?;
                             }
-                            "Transcribe" => {
+                            "Transcribe" | "Auto speech" => {
                                 transcript(&s, m, &cancel)?;
                             }
                             _ => {
@@ -522,6 +582,7 @@ impl Editor {
             let _ = tx.send(res.unwrap_or_else(|e| Msg::Error(format!("{e:#}"))));
             ctx.request_repaint();
         });
+        self.job.as_mut().unwrap().worker = Some(worker);
     }
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
@@ -590,6 +651,9 @@ impl Editor {
     }
     fn footer(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            if self.store.is_some() && ui.button("Jobs").clicked() {
+                self.dialog = "Processing".into()
+            }
             if let Some(j) = &self.job {
                 ui.label(&j.name);
                 if j.progress > 0. {
@@ -604,6 +668,10 @@ impl Editor {
                     ));
                 }
                 if ui.button("Cancel").clicked() {
+                    if let Task::Process(id, k) = &j.task {
+                        self.finished
+                            .insert(format!("{id}/{}", Task::label(k)), "Cancelled".into());
+                    }
                     self.job = None
                 }
             }
@@ -614,8 +682,10 @@ impl Editor {
                 {
                     self.paused = !self.paused;
                     if let Some(j) = &self.job {
-                        j.cancel
-                            .pause(self.paused || j.background && self.player.playing)
+                        j.cancel.pause(
+                            self.paused
+                                || j.background && (self.player.playing || self.player.scrubbing()),
+                        )
                     }
                 }
                 ui.small(format!("{} queued", self.jobs.len()));
@@ -638,8 +708,35 @@ impl eframe::App for Editor {
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(200));
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.leave() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose)
+            }
+            return;
+        }
+        if self.pending_save.is_some() {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.heading("An edit could not be saved");
+                ui.label(&self.status);
+                if ui.button("Review unsaved edit").clicked() {
+                    self.resolve_save();
+                }
+            });
+            return;
+        }
         self.poll();
         self.jobs(ctx);
+        let state = (
+            self.jobs.len(),
+            self.finished.len(),
+            self.job.as_ref().map(|j| j.start),
+        );
+        if self.last_queue != Some(state) {
+            match self.persist() {
+                Ok(()) => self.last_queue = Some(state),
+                Err(e) => self.status = format!("Queue save failed • {e:#}"),
+            }
+        }
         TopBottomPanel::top("header").show(ctx, |ui| self.header(ui));
         TopBottomPanel::bottom("status").show(ctx, |ui| self.footer(ui));
         if let Some(s) = self.recovery.clone() {
@@ -731,3 +828,121 @@ impl eframe::App for Editor {
     }
 }
 use adovinci::model::Key;
+
+impl Editor {
+    fn speech_running(&self, id: &str) -> bool {
+        self.job.as_ref().is_some_and(
+            |j| matches!(&j.task,Task::Process(m,k) if m==id&&Task::label(k)=="Transcribe"),
+        )
+    }
+    fn persist(&mut self) -> Result<()> {
+        if let Some(s) = &self.store {
+            let mut tasks = self.jobs.clone();
+            if let Some(j) = &self.job {
+                tasks.push_front(j.task.clone())
+            }
+            Queue {
+                tasks,
+                finished: self.finished.clone(),
+            }
+            .save(s, &mut self.queued_hash)?;
+        }
+        Ok(())
+    }
+    fn resolve_save(&mut self) -> bool {
+        use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+        let recording = self.voice.mic.as_ref().is_some_and(|m| m.path.is_some());
+        if !recording && self.pending_save.is_none() {
+            return true;
+        }
+        let choice = MessageDialog::new()
+            .set_title("Unsaved project changes")
+            .set_description(if recording {
+                "Save this voiceover in the project before closing?"
+            } else {
+                "The last edit could not be saved. Retry saving it? Choose No to discard that edit."
+            })
+            .set_buttons(MessageButtons::YesNoCancel)
+            .show();
+        match choice {
+            MessageDialogResult::Yes => {
+                if recording {
+                    let revision = self.p.revision;
+                    self.finish_take();
+                    return self.p.revision != revision;
+                }
+                if let Some((rev, ops)) = self.pending_save.clone() {
+                    match self.store.as_ref().unwrap().change(rev, "apply", &ops) {
+                        Ok(p) => {
+                            self.p = p;
+                            self.pending_save = None;
+                            self.player.invalidate();
+                        }
+                        Err(e) => {
+                            MessageDialog::new()
+                                .set_title("Save failed")
+                                .set_description(format!("{e:#}"))
+                                .show();
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            MessageDialogResult::No => {
+                if recording && let Some(mic) = self.voice.mic.as_mut() {
+                    let _ = mic.finish();
+                }
+                self.pending_save = None;
+                true
+            }
+            _ => false,
+        }
+    }
+    fn leave(&mut self) -> bool {
+        if !self.resolve_save() {
+            return false;
+        }
+        if let Err(e) = self.persist() {
+            rfd::MessageDialog::new()
+                .set_title("Could not save processing queue")
+                .set_description(format!("{e:#}"))
+                .show();
+            return false;
+        }
+        self.player.shutdown();
+        if let Some(j) = self.job.take() {
+            self.jobs.push_front(j.task.clone());
+            drop(j);
+        }
+        true
+    }
+    fn processing_ui(&mut self, ui: &mut Ui) {
+        ui.set_width(470.);
+        if let Some(job) = &self.job {
+            ui.strong(format!(
+                "{}   {}",
+                if self.paused { "Paused" } else { "Active" },
+                job.name
+            ));
+            ui.add(ProgressBar::new(job.progress as f32).show_percentage());
+        }
+        for task in &self.jobs {
+            ui.label(format!("Pending   {}", task.description(&self.p)));
+        }
+        ui.separator();
+        for m in &self.p.media {
+            let prefix = format!("{}/", m.id);
+            for (key, state) in self
+                .finished
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+            {
+                ui.label(format!("{}   {}   {}", m.name, &key[prefix.len()..], state));
+            }
+            if !m.audio {
+                ui.weak(format!("{}   Transcription skipped · no audio", m.name));
+            }
+        }
+    }
+}

@@ -16,6 +16,7 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
     }
     let mut result =
         json!({"fingerprint":hash,"original":m.fingerprint,"source":m.id,"inferred":{}});
+    let mut video_scan = None;
     if m.width > 0 {
         let mut c = ff();
         c.arg("-ss")
@@ -49,31 +50,19 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
         }
         result["inferred"]["rgb"] = json!(avg);
         if !m.still {
-            let mut child = ff()
-                .arg("-i")
-                .arg(&path)
-                .args([
-                    "-an",
-                    "-vf",
-                    "fps=2,scale=32:18,format=gray",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ])
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let mut reader = child.stdout.take().unwrap();
+            let mut reader = crate::segments::Scan::new(s, m, true, cancel)?;
             let mut buf = [0u8; 576];
             let mut prev = buf;
             let mut scenes = vec![];
             let mut motion = vec![];
             let mut n = 0;
-            while reader.read_exact(&mut buf).is_ok() {
-                if cancel.checkpoint().is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    anyhow::bail!("cancelled")
+            loop {
+                match reader.read_exact(&mut buf) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e.into()),
                 }
+                cancel.checkpoint()?;
                 let diff = buf
                     .iter()
                     .zip(prev)
@@ -87,42 +76,37 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
                 prev = buf;
                 n += 1
             }
-            ensure!(child.wait()?.success(), "scene scan failed");
+            video_scan = Some(reader);
             result["inferred"]["scenes"] = json!(scenes);
             result["inferred"]["motion_2hz"] = json!(motion);
         }
     }
     if m.audio {
-        scan_audio(s, m, cancel, &mut result)?;
+        let audio = scan_audio(s, m, cancel, &mut result)?;
+        write(&index, &serde_json::to_vec(&result)?, true)?;
+        audio.clear();
+    } else {
+        write(&index, &serde_json::to_vec(&result)?, true)?;
     }
-    write(&index, &serde_json::to_vec(&result)?, true)?;
+    if let Some(scan) = video_scan {
+        scan.clear()
+    }
     Ok(result)
 }
 pub fn waveform(s: &Store, m: &Media, cancel: &Cancel) -> Result<()> {
     let mut scratch = json!({"inferred":{}});
-    scan_audio(s, m, cancel, &mut scratch)
+    scan_audio(s, m, cancel, &mut scratch)?.clear();
+    Ok(())
 }
-fn scan_audio(s: &Store, m: &Media, cancel: &Cancel, result: &mut Value) -> Result<()> {
+fn scan_audio<'a>(
+    s: &Store,
+    m: &Media,
+    cancel: &'a Cancel,
+    result: &mut Value,
+) -> Result<crate::segments::Scan<'a>> {
     let dir = cache(s, m);
     fs::create_dir_all(&dir)?;
-    let mut child = ff()
-        .arg("-i")
-        .arg(s.locate(m, true)?)
-        .args([
-            "-vn",
-            "-af",
-            "aresample=8000:async=1:first_pts=0",
-            "-ac",
-            "1",
-            "-ar",
-            "8000",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut reader = child.stdout.take().unwrap();
+    let mut reader = crate::segments::Scan::new(s, m, false, cancel)?;
     let mut buf = [0u8; 800];
     let mut peaks = vec![];
     let mut detail = vec![];
@@ -155,11 +139,7 @@ fn scan_audio(s: &Store, m: &Media, cancel: &Cancel, result: &mut Value) -> Resu
             }
             detail.extend([(neg / 128).min(255) as u8, (pos / 128).min(255) as u8]);
         }
-        if cancel.checkpoint().is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("cancelled")
-        }
+        cancel.checkpoint()?;
         for pair in buf.chunks_exact(2) {
             let v = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.;
             sum += v * v;
@@ -191,7 +171,7 @@ fn scan_audio(s: &Store, m: &Media, cancel: &Cancel, result: &mut Value) -> Resu
         mean = mean * 0.9 + peak as f64 * 0.1;
         peaks.push(peak)
     }
-    ensure!(child.wait()?.success(), "waveform scan failed");
+
     if quiet >= 10 {
         silence.push([(peaks.len() - quiet) as f64 / 20., m.duration])
     }
@@ -202,7 +182,7 @@ fn scan_audio(s: &Store, m: &Media, cancel: &Cancel, result: &mut Value) -> Resu
     result["inferred"]["onsets"] = json!(beats);
 
     write(&dir.join("wave400.bin"), &detail, true)?;
-    Ok(())
+    Ok(reader)
 }
 pub fn transcript(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
     crate::speech::transcribe(s, m, cancel, false)
@@ -228,6 +208,7 @@ pub struct Control {
     cancelled: AtomicBool,
     paused: AtomicBool,
     permille: AtomicU32,
+    restored: AtomicU32,
 }
 pub type Cancel = Arc<Control>;
 impl Control {
@@ -246,6 +227,12 @@ impl Control {
     pub fn set_progress(&self, fraction: f64) {
         self.permille
             .store((fraction * 1000.).clamp(0., 999.) as u32, Ordering::Relaxed);
+    }
+    pub fn restored(&self) -> u32 {
+        self.restored.load(Ordering::Relaxed)
+    }
+    pub(crate) fn reuse(&self) {
+        self.restored.fetch_add(1, Ordering::Relaxed);
     }
     pub fn progress(&self) -> f64 {
         self.permille.load(Ordering::Relaxed) as f64 / 1000.
@@ -393,7 +380,7 @@ fn decimal(v: &Value) -> f64 {
         .or_else(|| v.as_f64())
         .unwrap_or_default()
 }
-fn inspect(store: &Store, p: &Path) -> Result<Media> {
+pub(crate) fn inspect(store: &Store, p: &Path) -> Result<Media> {
     let out = command("ffprobe")
         .args([
             "-v",
@@ -551,6 +538,16 @@ pub fn probe(store: &Store, path: &Path) -> Result<Media> {
 /// Drain a fragmented MP4 into a private file. When the reader waits, the bounded
 /// OS pipe fills and FFmpeg stops producing packets without losing encoder state.
 fn encode_proxy(cmd: &mut Command, path: &Path, duration: f64, cancel: &Cancel) -> Result<()> {
+    encode_range(cmd, path, duration, cancel, 0., 1.)
+}
+pub(crate) fn encode_range(
+    cmd: &mut Command,
+    path: &Path,
+    duration: f64,
+    cancel: &Cancel,
+    base: f64,
+    span: f64,
+) -> Result<()> {
     cancel.checkpoint()?;
     let mut file = File::create_new(path)?;
     let report = path.with_extension("progress");
@@ -611,7 +608,8 @@ fn encode_proxy(cmd: &mut Command, path: &Path, duration: f64, cancel: &Cancel) 
                         .find_map(|line| line.strip_prefix("out_time_us=")?.parse::<f64>().ok())
                     {
                         cancel.permille.store(
-                            (us / 1000. / duration).clamp(0., 999.) as u32,
+                            (base * 1000. + span * (us / 1000. / duration).clamp(0., 999.))
+                                .min(999.) as u32,
                             Ordering::Relaxed,
                         );
                     }
@@ -690,7 +688,7 @@ pub fn prepare(
     let tmp = tempfile::tempdir_in(&dir)?;
     let output = tmp.path().join("preview.mp4");
     let mut c = ff();
-    c.arg("-i").arg(source).args([
+    c.arg("-i").arg(&source).args([
         "-map",
         "0:v:0",
         "-map",
@@ -715,7 +713,11 @@ pub fn prepare(
     if m.audio {
         c.args(["-af", "aresample=async=1:first_pts=0"]);
     }
-    encode_proxy(&mut c, &output, m.duration, cancel)?;
+    if m.duration > 15. {
+        crate::segments::proxy(s, &m, settings, &[&source], None, &output, cancel)?;
+    } else {
+        encode_proxy(&mut c, &output, m.duration, cancel)?;
+    }
     let info = inspect(s, &output)?;
     ensure!(
         info.audio == m.audio && (info.duration - m.duration).abs() < 0.25,
@@ -765,7 +767,8 @@ pub fn draft_sphere(s: &Store, m: &Media, settings: &Settings, cancel: &Cancel) 
     }
     let mut cmd = ff();
     cmd.arg("-i").arg(&input);
-    if layout.is_none() && !m.lens.is_empty() && m.width == m.height {
+    let second = layout.is_none() && !m.lens.is_empty() && m.width == m.height;
+    if second {
         cmd.arg("-i").arg(s.resolve(&m.lens));
         layout = Some("[0:v:0][1:v:0]hstack=inputs=2,".into())
     }
@@ -800,7 +803,17 @@ pub fn draft_sphere(s: &Store, m: &Media, settings: &Settings, cancel: &Cancel) 
     if m.audio {
         cmd.args(["-af", "aresample=async=1:first_pts=0"]);
     }
-    encode_proxy(&mut cmd, &dest, m.duration, cancel)?;
+    if m.duration > 15. {
+        let lens = s.resolve(&m.lens);
+        let mut inputs = vec![input.as_path()];
+        if second {
+            inputs.push(&lens)
+        }
+        let filter = format!("{layout}v360=input=dfisheye:output=e:w={width}:h={height}");
+        crate::segments::proxy(s, m, settings, &inputs, Some(&filter), &dest, cancel)?;
+    } else {
+        encode_proxy(&mut cmd, &dest, m.duration, cancel)?;
+    }
     let out = inspect(s, &dest)?;
     ensure!(
         (out.duration - m.duration).abs() < 0.25 && out.width == out.height * 2,

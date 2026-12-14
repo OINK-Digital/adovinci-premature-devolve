@@ -244,7 +244,12 @@ pub struct Settings {
     pub proxy_width: u32,
     pub crf: u32,
     pub auto_proxy: bool,
+    #[serde(skip_serializing_if = "enabled")]
+    pub auto_transcribe: bool,
     pub battery: bool,
+}
+fn enabled(value: &bool) -> bool {
+    *value
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -255,6 +260,7 @@ impl Default for Settings {
             proxy_width: 960,
             crf: 23,
             auto_proxy: true,
+            auto_transcribe: true,
             battery: false,
         }
     }

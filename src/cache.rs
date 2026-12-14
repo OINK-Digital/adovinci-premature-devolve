@@ -84,3 +84,20 @@ mod tests {
         assert!(FrameCache::new(64).lookup(4, 2, true).is_none());
     }
 }
+
+/// Return at most 80 ms from the audible stereo mix, retaining L/R order in reverse.
+pub fn snippet(samples: &[f32], index: usize, count: usize, reverse: bool) -> Vec<f32> {
+    let frames = samples.len() / 2;
+    if count == 0 || index >= count || frames == 0 {
+        return vec![];
+    }
+    let pivot = frames * (index + usize::from(reverse)) / count;
+    let n = 3840.min(if reverse { pivot } else { frames - pivot });
+    let mut result = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let j = if reverse { pivot - 1 - i } else { pivot + i };
+        let envelope = (i.min(n - i - 1) as f32 / 120.).min(1.);
+        result.extend([samples[2 * j] * envelope, samples[2 * j + 1] * envelope]);
+    }
+    result
+}

@@ -568,7 +568,15 @@ fn local_narration() -> Result<()> {
     let s = Store::new(dir.path().join("Talk.ado"))?;
     s.create()?;
     let file = std::path::PathBuf::from(std::env::var("ADOVINCI_SPEECH_FIXTURE")?);
-    let m = probe(&s, &file)?;
+    let mut m = probe(&s, &file)?;
+    let proxy = dir.path().join("existing.mp4");
+    run(
+        ff().arg("-i").arg(&file).args(["-c:a", "aac"]).arg(&proxy),
+        &Cancel::default(),
+    )?;
+    m.path = "offline.wav".into();
+    m.proxy = s.relative(&proxy);
+    let original_proxy = fs::read(&proxy)?;
     s.change(0,"apply",&[json!({"op":"add_media","value":m}),json!({"op":"place","value":{"id":"voice","track":"A1","media":m.id,"start":30,"len":(m.duration*30.).round() as i64}})])?;
     let cancel = Cancel::default();
     let call = |q| api::call(&s, &q, &cancel, |_| {});
@@ -578,6 +586,7 @@ fn local_narration() -> Result<()> {
     let modified = path.metadata()?.modified()?;
     assert_eq!(call(request)?, summary);
     assert_eq!(path.metadata()?.modified()?, modified);
+    assert_eq!(fs::read(&proxy)?, original_proxy);
     let result = call(json!({"action":"dialogue","query":"mountain","caption_track":"T1"}))?;
     println!("{result}");
     assert_eq!(result["total"], 1);
@@ -1201,5 +1210,201 @@ fn review_uses_source_audio_and_leaves_proposal_uncommitted() -> Result<()> {
     assert!(call(json!({"action":"review","revision":0,"ops":ops})).is_err());
     assert_eq!(s.read()?.revision, 1);
     assert!(s.read()?.clips.is_empty());
+    Ok(())
+}
+
+#[test]
+fn linked_edits_preserve_sync_and_do_not_ripple_unrelated_tracks() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Linked.ado"))?;
+    s.create()?;
+    let m = Media {
+        id: "movie".into(),
+        width: 320,
+        height: 240,
+        duration: 10.,
+        audio: true,
+        ..Default::default()
+    };
+    let mut ops = vec![json!({"op":"add_media","value":m})];
+    for (i, start) in [0, 120, 240, 360].into_iter().enumerate() {
+        for t in ["V1", "A1"] {
+            ops.push(json!({"op":"place","value":{"id":format!("{t}_{i}"),"media":m.id,"track":t,"start":start,"len":90,"link":format!("pair{i}")}}))
+        }
+    }
+    ops.push(json!({"op":"place","value":{"id":"music","media":m.id,"track":"A2","start":125,"len":170}}));
+    let p = s.change(0, "apply", &ops)?;
+    let closed = p.apply(&p.gap_extract("V1", 90, 120, true)?)?;
+    for id in ["V1_1", "A1_1"] {
+        assert_eq!(closed.clips[closed.index(id)?].start, 90);
+    }
+    assert_eq!(closed.clips[closed.index("music")?].start, 125);
+    for previous in [true, false] {
+        let (batch, _) = p.linked_ripple("V1", 150, previous, true)?;
+        assert_eq!(batch.len(), 2);
+        let q = p.apply(&batch)?;
+        assert_eq!(q.clips[q.index("music")?].start, 125);
+        assert_eq!(
+            q.clips[q.index("A1_2")?].start,
+            if previous { 210 } else { 180 }
+        );
+        assert_eq!(
+            q.clips[q.index("V1_1")?].source,
+            q.clips[q.index("A1_1")?].source
+        );
+        assert_eq!(q.sync_delta(&q.clips[q.index("A1_1")?]), Some(0));
+    }
+    let (split, ids) = p.linked_split(&p.clips[0], 30, true)?;
+    let cut = p.apply(&split)?;
+    assert_eq!(ids.len(), 2);
+    assert_eq!(
+        cut.clips[cut.index(&ids[0])?].link,
+        cut.clips[cut.index(&ids[1])?].link
+    );
+    assert_ne!(cut.clips[cut.index(&ids[0])?].link, p.clips[0].link);
+    let trimmed = p.apply(&p.linked_resize(&p.clips[0], true, 10, true)?)?;
+    assert_eq!(trimmed.clips[0].start, trimmed.clips[1].start);
+    let selected = vec![p.clips[0].clone(), p.clips[1].clone(), p.clips[4].clone()];
+    let batch = p.ripple_selection(&selected, true)?;
+    assert_eq!(batch.len(), 4);
+    let q = s.change(1, "apply", &batch)?;
+    for t in ["V1", "A1"] {
+        assert_eq!(q.clips[q.index(&format!("{t}_1"))?].start, 30);
+        assert_eq!(q.clips[q.index(&format!("{t}_3"))?].start, 180);
+    }
+    assert_eq!(json!(s.change(2, "undo", &[])?.clips), json!(p.clips));
+    let locked = p.apply(&[json!({"op":"track","id":"A1","value":{"locked":true}})])?;
+    assert!(locked.linked_ripple("V1", 20, true, true).is_err());
+    let blocked =
+        p.apply(&[json!({"op":"place","value":{"track":"A1","media":m.id,"start":10,"len":25}})])?;
+    assert!(blocked.ripple_selection(&selected, true).is_err());
+    let q = p.apply(&[json!({"op":"move","id":"A1_0","start":8})])?;
+    assert_eq!(q.sync_delta(&q.clips[1]), Some(8));
+    let synced = q.apply(&[q.resync(&q.clips[1])?])?;
+    assert_eq!(synced.sync_delta(&synced.clips[1]), Some(0));
+    Ok(())
+}
+
+#[test]
+fn resume_queue_skips_completed_work_and_uses_proxy_without_original() -> Result<()> {
+    use crate::processing::{Queue, Task};
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Queue.ado"))?;
+    s.create()?;
+    let mut m = marker_source(&s, 48000)?;
+    m.proxy = m.path.clone();
+    m.path = "offline.mov".into();
+    let p = s.change(0, "apply", &[json!({"op":"add_media","value":m})])?;
+    assert!(p.settings.auto_transcribe);
+    let mut queue = Queue::default();
+    for k in ["Proxy", "Index", "Auto speech", "Transcribe"] {
+        queue.tasks.push_back(Task::Process(m.id.clone(), k.into()))
+    }
+    queue.save(&s, &mut None)?;
+    let mut q = Queue::load(&s, &s.read()?)?;
+    assert_eq!(q.tasks.len(), 2);
+    assert!(matches!(q.tasks.pop_front(),Some(Task::Process(_,k)) if k=="Index"));
+    assert!(matches!(q.tasks.pop_front(),Some(Task::Process(_,k)) if k=="Auto speech"));
+    let dir = cache(&s, &m);
+    fs::create_dir_all(&dir)?;
+    let old = json!({"fingerprint":"earlier-proxy-hash","original":m.fingerprint,"transcription":[{"text":"ready","offsets":{"from":20,"to":450}}]});
+    fs::write(dir.join("transcript.json"), serde_json::to_vec(&old)?)?;
+    assert_eq!(transcript(&s, &m, &Cancel::default())?, old);
+    assert_eq!(Queue::load(&s, &p)?.tasks.len(), 1);
+    assert!(s.resolve(&m.proxy).is_file());
+    Ok(())
+}
+#[test]
+fn scrub_sound_is_bounded_faded_and_reverses_pairs() {
+    let samples = (0..12000)
+        .flat_map(|i| [i as f32, -(i as f32)])
+        .collect::<Vec<_>>();
+    for reverse in [true, false] {
+        let audio = crate::cache::snippet(&samples, 1, 3, reverse);
+        assert_eq!(audio.len(), 7680);
+        assert_eq!(audio[0], 0.);
+        assert_eq!(audio[7679], 0.);
+        assert_eq!(audio[400], if reverse { 7799. } else { 4200. });
+        assert_eq!(audio[400], -audio[401]);
+    }
+}
+
+#[test]
+fn resume_proxy_and_scan_from_verified_parts() -> Result<()> {
+    use std::{io::Read, thread, time::Duration};
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Segments.ado"))?;
+    s.create()?;
+    let path = tmp.path().join("video.mp4");
+    run(
+        ff().args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=128x64:rate=30000/1001:duration=62",
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=if(between(t\,35\,35.25)\,0.8*sin(440*2*PI*t)\,0):d=62:s=48000",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&path),
+        &Cancel::default(),
+    )?;
+    let m = probe(&s, &path)?;
+    let settings = Settings {
+        proxy_width: 96,
+        ..Default::default()
+    };
+    let cancel = Cancel::default();
+    let dir = cache(&s, &m);
+    thread::scope(|scope| -> Result<()> {
+        let handle = scope.spawn(|| prepare(&s, &m, &settings, &cancel, false));
+        while !handle.is_finished() {
+            if walkdir::WalkDir::new(&dir)
+                .into_iter()
+                .flatten()
+                .any(|item| item.file_name() == "v0.hash")
+            {
+                cancel.cancel();
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let result = handle.join().unwrap();
+        assert!(cancel.cancelled(), "{result:?}");
+        assert!(result.is_err());
+        Ok(())
+    })?;
+    let next = Cancel::default();
+    let result = prepare(&s, &m, &settings, &next, false)?;
+    assert!(next.restored() >= 1);
+    let proxy = s.resolve(result["proxy"].as_str().unwrap());
+    let info = probe(&s, &proxy)?;
+    assert!(info.audio && (info.duration - m.duration).abs() < 0.05);
+    let stream = ff()
+        .arg("-i")
+        .arg(&proxy)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"])
+        .output()?;
+    assert!(stream.status.success());
+    let onset = stream
+        .stdout
+        .chunks_exact(2)
+        .position(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs() > 4000)
+        .unwrap();
+    assert!(onset.abs_diff(35 * 48000) < 48, "marker at {onset}");
+    for video in [true, false] {
+        let mut first = crate::segments::Scan::new(&s, &m, video, &next)?;
+        first.read_exact(&mut [0; 4])?;
+    }
+    let resumed = Cancel::default();
+    let index = analyze(&s, &m, &resumed)?;
+    assert_eq!(resumed.restored(), 2);
+    assert!(index["waveform_20hz"].as_array().unwrap().len() >= 1240);
+    assert!(index["inferred"]["motion_2hz"].as_array().unwrap().len() >= 124);
     Ok(())
 }

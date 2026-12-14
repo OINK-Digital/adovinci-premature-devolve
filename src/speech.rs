@@ -101,7 +101,7 @@ pub fn transcribe(s: &Store, m: &Media, cancel: &Cancel, force: bool) -> Result<
     if !force
         && let Ok(data) = fs::read(&dest)
         && let Ok(v) = serde_json::from_slice::<Value>(&data)
-        && v["fingerprint"] == hash
+        && (v["fingerprint"] == hash || !m.fingerprint.is_empty() && v["original"] == m.fingerprint)
         && v.get("original").is_none_or(|v| v == &m.fingerprint)
         && serde_json::from_value::<WordList>(v.clone()).is_ok()
     {
@@ -128,8 +128,35 @@ pub fn transcribe(s: &Store, m: &Media, cancel: &Cancel, force: bool) -> Result<
         .arg(tmp.path().join("words"));
     let duration = (m.duration * 1000.).ceil() as i64;
     ensure!(duration > 0, "empty audio source");
-    let mut at = 0;
-    let mut cues = vec![];
+    let checkpoint = dir.join("transcription.pending.json");
+    let signature = json!([
+        m.fingerprint,
+        model_hash,
+        language,
+        duration,
+        if m.fingerprint.is_empty() {
+            &hash
+        } else {
+            &m.fingerprint
+        }
+    ]);
+    let mut at = 0i64;
+    let mut cues: Vec<Value> = vec![];
+    if !force
+        && let Ok(bytes) = fs::read(&checkpoint)
+        && let Ok((key, offset, saved)) = serde_json::from_slice::<(Value, i64, Vec<Value>)>(&bytes)
+        && key == signature
+        && offset > 0
+        && offset <= duration
+        && saved
+            .iter()
+            .all(|v| serde_json::from_value::<Segment>(v.clone()).is_ok())
+    {
+        cancel.reuse();
+        at = offset;
+        cues = saved;
+        cancel.set_progress(at as f64 / duration as f64);
+    }
     while at < duration {
         let end = split_at(at, duration, &quiet);
         run(
@@ -167,6 +194,11 @@ pub fn transcribe(s: &Store, m: &Media, cancel: &Cancel, force: bool) -> Result<
         fs::remove_file(&wav)?;
         fs::remove_file(&words)?;
         at = end;
+        write(
+            &checkpoint,
+            &serde_json::to_vec(&(&signature, at, &cues))?,
+            true,
+        )?;
         cancel.set_progress(at as f64 / duration as f64);
     }
     cancel.checkpoint()?;
@@ -176,6 +208,7 @@ pub fn transcribe(s: &Store, m: &Media, cancel: &Cancel, force: bool) -> Result<
     );
     let result = json!({"fingerprint":hash,"original":m.fingerprint,"language":language,"engine":"whisper.cpp","model_hash":model_hash,"transcription":cues});
     write(&dest, &serde_json::to_vec(&result)?, true)?;
+    let _ = fs::remove_file(checkpoint);
     Ok(result)
 }
 

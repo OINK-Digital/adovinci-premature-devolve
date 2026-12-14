@@ -141,3 +141,5 @@ Use the selected source offset in seconds and timeline start and length in frame
 ```
 
 The optional `over` checks video track order. Existing audio remains in place and ambient audio mixes with it. The overlay rejects video overlap on the destination track unless `allow_overlap` is true. Both candidates and broll accept `allow_repeat` to permit reuse of source ranges.
+
+The desktop queues transcription for new recordings with audio by default. Set auto_transcribe to false in a settings patch to disable it. API clients can call transcribe explicitly. Low-level split and extract operations stay on one clip or track. Include corresponding linked partners in the same batch unless explicitly isolated. Merge overlapping ripple intervals per lane and apply from right to left.

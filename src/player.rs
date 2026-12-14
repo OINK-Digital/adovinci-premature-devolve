@@ -21,6 +21,12 @@ use eframe::egui::*;
 use std::{collections::VecDeque, sync::mpsc, thread, time::Instant};
 pub struct Player {
     pub speaker: Option<Speaker>,
+    pub scrub_audio: bool,
+    pub scrub_info: String,
+    scrub_count: u64,
+    scrub_hits: u64,
+    scrub: Option<Scrub>,
+    workers: Vec<thread::JoinHandle<()>>,
     pub frame: i64,
     pub rate: f64,
     pub width: u32,
@@ -54,6 +60,12 @@ impl Default for Player {
             .unwrap_or_default();
         Self {
             speaker: speaker.ok(),
+            scrub_audio: true,
+            scrub_info: String::new(),
+            scrub_count: 0,
+            scrub_hits: 0,
+            scrub: None,
+            workers: vec![],
             frame: 0,
             rate: 1.,
             width: 640,
@@ -81,17 +93,21 @@ impl Default for Player {
 }
 impl Drop for Player {
     fn drop(&mut self) {
-        self.stop()
+        self.shutdown()
     }
 }
 impl Player {
     pub fn invalidate(&mut self) {
+        if self.scrub.is_some() {
+            self.stop()
+        }
         self.snapshot = None;
         self.last = None;
         self.dirty = true;
     }
     pub fn stop(&mut self) {
         self.cancel.cancel();
+        self.scrub = None;
         self.rx = None;
         self.queue.clear();
         if let Some(s) = &self.speaker {
@@ -123,6 +139,15 @@ impl Player {
         }
     }
     pub fn tick(&mut self, ctx: &Context, s: &Store, p: &Project) {
+        self.workers.retain(|h| !h.is_finished());
+        if self.scrub.is_some() {
+            if ctx.input(|i| i.pointer.primary_down()) && !self.dirty {
+                self.update_scrub(ctx);
+                ctx.request_repaint_after(Duration::from_millis(10));
+                return;
+            }
+            self.seek(self.frame)
+        }
         let q = self.source.as_ref().unwrap_or(p);
         let fps = q.settings.fps;
         let end = q.end();
@@ -145,7 +170,7 @@ impl Player {
                 proxy: self.proxy,
             };
             if self.snapshot.as_ref().is_none_or(|view| view.key != key) {
-                let budget = if q.settings.battery { 32 } else { 96 };
+                let budget = if q.settings.battery { 24 } else { 72 };
                 self.snapshot = Some(Snapshot {
                     key,
                     project: Arc::new(q.clone()),
@@ -181,14 +206,7 @@ impl Player {
                 self.rx = None;
                 self.queue.push_back(hit);
             } else {
-                thread::spawn(move || {
-                    if !play {
-                        // Coalesce rapid scrub events before launching an external decoder.
-                        thread::sleep(Duration::from_millis(24));
-                        if cancel.cancelled() {
-                            return;
-                        }
-                    }
+                self.workers.push(thread::spawn(move || {
                     let [w, h] = preview_size(&q, width);
                     let bytes_per_frame = w as i64 * h as i64 * 3;
                     let cap = if q.settings.battery { 12 } else { 32 } * 1024 * 1024;
@@ -236,7 +254,7 @@ impl Player {
                         }
                         at += if reverse { -count } else { count };
                     }
-                });
+                }));
             }
         }
         if self.queue.len() < 2 {
@@ -323,17 +341,8 @@ impl Player {
                 continue;
             }
             if self.last != Some(self.frame) {
-                let n = data.size[0] * data.size[1] * 3;
-                let from = i as usize * n;
-                self.rgb.clear();
-                self.rgb.extend_from_slice(&data.rgb[from..from + n]);
-                self.size = data.size;
-                let img = ColorImage::from_rgb(data.size, &self.rgb);
-                if let Some(t) = &mut self.texture {
-                    t.set(img, TextureOptions::LINEAR)
-                } else {
-                    self.texture = Some(ctx.load_texture("program", img, TextureOptions::LINEAR))
-                }
+                let data = data.clone();
+                self.show_frame(ctx, &data, i as usize);
                 self.last = Some(self.frame)
             }
             break;
@@ -365,5 +374,190 @@ impl Player {
             );
         }
         response
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    frame: i64,
+    reverse: bool,
+    generation: u64,
+    sound: bool,
+    sent: Instant,
+}
+struct Scrub {
+    tx: mpsc::Sender<Request>,
+    rx: mpsc::Receiver<(Request, Result<Arc<Frames>, String>, Duration, bool)>,
+    last: Request,
+}
+impl Player {
+    pub fn shutdown(&mut self) {
+        self.stop();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+    pub fn scrubbing(&self) -> bool {
+        self.scrub.is_some()
+    }
+    pub fn scrub_to(&mut self, ctx: &Context, s: &Store, p: &Project, frame: i64) {
+        let end = self.source.as_ref().unwrap_or(p).end();
+        if end <= 0 {
+            return;
+        }
+        let frame = frame.clamp(0, end - 1);
+        let sound = self.scrub_audio && self.speaker.is_some();
+        let reverse = frame < self.frame;
+        if let Some(state) = &mut self.scrub {
+            if state.last.frame == frame {
+                return;
+            }
+            let changed = state.last.reverse != reverse;
+            state.last = Request {
+                frame,
+                reverse,
+                sound,
+                sent: Instant::now(),
+                generation: state.last.generation + u64::from(changed),
+            };
+            if changed && let Some(s) = &self.speaker {
+                s.clear()
+            }
+            let _ = state.tx.send(state.last);
+            self.frame = frame;
+            return;
+        }
+        self.stop();
+        self.error.clear();
+        self.frame = frame;
+        self.dirty = false;
+        self.cancel = Cancel::default();
+        let token = self.cancel.clone();
+        let project = self.source.as_ref().unwrap_or(p).clone();
+        let s = s.clone();
+        let ctx = ctx.clone();
+        let width = self
+            .width
+            .min(if project.settings.battery { 320 } else { 480 });
+        let proxy = self.proxy;
+        let (tx, requests) = mpsc::channel::<Request>();
+        let (result, rx) = mpsc::sync_channel(1);
+        let last = Request {
+            frame,
+            reverse,
+            generation: 0,
+            sound,
+            sent: Instant::now(),
+        };
+        let _ = tx.send(last);
+        self.scrub = Some(Scrub { tx, rx, last });
+        let cache = if project.settings.battery { 8 } else { 24 };
+        self.workers.push(thread::spawn(move || {
+            let cache = FrameCache::new(cache * 1024 * 1024);
+            let fps = project.settings.fps;
+            let span = (fps * 0.145).ceil().clamp(2., 12.) as i64;
+            while let Ok(mut request) = requests.recv() {
+                // Coalesce pending pointer moves without starving the in-flight decoder.
+                for newer in requests.try_iter() {
+                    request = newer
+                }
+                if token.cancelled() {
+                    break;
+                }
+                let began = Instant::now();
+                let frame = request.frame;
+                let first = if request.reverse {
+                    (frame + 1 - span).max(0)
+                } else {
+                    frame
+                };
+                let count = (end - first).min(span);
+                let hit = cache
+                    .lookup(frame, 1, false)
+                    .filter(|block| !request.sound || !block.samples.is_empty());
+                let cached = hit.is_some();
+                let data = if let Some(block) = hit {
+                    Ok(block)
+                } else {
+                    frames(
+                        &s,
+                        &project,
+                        first,
+                        count,
+                        width,
+                        proxy,
+                        request.sound,
+                        &token,
+                    )
+                    .map(|block| {
+                        let block = Arc::new(block);
+                        cache.insert(block.clone());
+                        block
+                    })
+                    .map_err(|e| format!("{e:#}"))
+                };
+                if token.cancelled()
+                    || result
+                        .send((request, data, began.elapsed(), cached))
+                        .is_err()
+                {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        }));
+    }
+    fn update_scrub(&mut self, ctx: &Context) {
+        let Some(state) = self.scrub.as_mut() else {
+            return;
+        };
+        let Ok((request, result, decode, cached)) = state.rx.try_recv() else {
+            return;
+        };
+        if request.generation != state.last.generation {
+            return;
+        }
+        let block = match result {
+            Ok(data) => data,
+            Err(e) => {
+                self.error = e;
+                return;
+            }
+        };
+        let index = (state.last.frame - block.first).clamp(0, block.count as i64 - 1) as usize;
+        let at = block.first + index as i64;
+        self.show_frame(ctx, &block, index);
+        self.scrub_count += 1;
+        self.scrub_hits += u64::from(cached);
+        self.scrub_info = format!(
+            "Last scrub   {} ms age   {} ms decode   {} frames behind   {} / {} cache hits",
+            request.sent.elapsed().as_millis(),
+            decode.as_millis(),
+            at.abs_diff(self.frame),
+            self.scrub_hits,
+            self.scrub_count
+        );
+        if request.sound
+            && self.scrub_audio
+            && let Some(device) = &self.speaker
+        {
+            let pcm = adovinci::cache::snippet(&block.samples, index, block.count, request.reverse);
+            let mut queue = device.queue.lock().unwrap();
+            queue.pcm.clear();
+            queue.pcm.extend(pcm);
+        }
+    }
+    fn show_frame(&mut self, ctx: &Context, data: &Frames, index: usize) {
+        let n = data.size[0] * data.size[1] * 3;
+        let from = index * n;
+        self.rgb.clear();
+        self.rgb.extend_from_slice(&data.rgb[from..from + n]);
+        self.size = data.size;
+        let img = ColorImage::from_rgb(data.size, &self.rgb);
+        if let Some(t) = &mut self.texture {
+            t.set(img, TextureOptions::LINEAR)
+        } else {
+            self.texture = Some(ctx.load_texture("program", img, TextureOptions::LINEAR))
+        }
     }
 }
