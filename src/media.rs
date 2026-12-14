@@ -9,6 +9,9 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
         && v["fingerprint"] == hash
         && v["original"] == m.fingerprint
     {
+        if m.audio && !dir.join("wave400.bin").is_file() {
+            waveform(s, m, cancel)?;
+        }
         return Ok(v);
     }
     let mut result =
@@ -90,82 +93,116 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
         }
     }
     if m.audio {
-        let mut child = ff()
-            .arg("-i")
-            .arg(path)
-            .args([
-                "-vn",
-                "-af",
-                "aresample=8000:async=1:first_pts=0",
-                "-ac",
-                "1",
-                "-ar",
-                "8000",
-                "-f",
-                "s16le",
-                "pipe:1",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut reader = child.stdout.take().unwrap();
-        let mut buf = [0u8; 800];
-        let mut peaks = vec![];
-        let mut beats = vec![];
-        let mut silence = vec![];
-        let mut quiet = 0;
-        let mut sum = 0f64;
-        let mut samples = 0usize;
-        let mut max = 0f64;
-        let mut mean = 0.;
-        while reader.read_exact(&mut buf).is_ok() {
-            if cancel.checkpoint().is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!("cancelled")
-            }
-            for pair in buf.chunks_exact(2) {
-                let v = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.;
-                sum += v * v;
-                max = max.max(v.abs());
-                samples += 1
-            }
-            let peak = buf
-                .chunks_exact(2)
-                .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs() / 129)
-                .max()
-                .unwrap_or(0);
-            let i = peaks.len();
-            if peak < 5 {
-                quiet += 1
-            } else {
-                if quiet >= 10 {
-                    silence.push([(i - quiet) as f64 / 20., i as f64 / 20.])
-                }
-                quiet = 0
-            }
-            if peak as f64 > mean * 1.8
-                && peak > 32
-                && beats
-                    .last()
-                    .is_none_or(|t: &f64| i as f64 / 20. - *t > 0.22)
-            {
-                beats.push(i as f64 / 20.)
-            }
-            mean = mean * 0.9 + peak as f64 * 0.1;
-            peaks.push(peak)
-        }
-        ensure!(child.wait()?.success(), "waveform scan failed");
-        if quiet >= 10 {
-            silence.push([(peaks.len() - quiet) as f64 / 20., m.duration])
-        }
-        result["peak_dbfs"] = json!(20. * max.max(0.000001).log10());
-        result["rms_dbfs"] = json!(10. * (sum / samples.max(1) as f64).max(1e-12).log10());
-        result["waveform_20hz"] = json!(peaks);
-        result["inferred"]["silence"] = json!(silence);
-        result["inferred"]["onsets"] = json!(beats);
+        scan_audio(s, m, cancel, &mut result)?;
     }
     write(&index, &serde_json::to_vec(&result)?, true)?;
     Ok(result)
+}
+pub fn waveform(s: &Store, m: &Media, cancel: &Cancel) -> Result<()> {
+    let mut scratch = json!({"inferred":{}});
+    scan_audio(s, m, cancel, &mut scratch)
+}
+fn scan_audio(s: &Store, m: &Media, cancel: &Cancel, result: &mut Value) -> Result<()> {
+    let dir = cache(s, m);
+    fs::create_dir_all(&dir)?;
+    let mut child = ff()
+        .arg("-i")
+        .arg(s.locate(m, true)?)
+        .args([
+            "-vn",
+            "-af",
+            "aresample=8000:async=1:first_pts=0",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut reader = child.stdout.take().unwrap();
+    let mut buf = [0u8; 800];
+    let mut peaks = vec![];
+    let mut detail = vec![];
+    let mut beats = vec![];
+    let mut silence = vec![];
+    let mut quiet = 0;
+    let mut sum = 0f64;
+    let mut samples = 0usize;
+    let mut max = 0f64;
+    let mut mean = 0.;
+    loop {
+        let mut used = 0;
+        while used < buf.len() {
+            let n = reader.read(&mut buf[used..])?;
+            if n == 0 {
+                break;
+            }
+            used += n;
+        }
+        if used == 0 {
+            break;
+        }
+        let buf = &buf[..used];
+        for window in buf.chunks(40) {
+            let (mut neg, mut pos) = (0i32, 0i32);
+            for pair in window.chunks_exact(2) {
+                let v = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+                neg = neg.max(-v);
+                pos = pos.max(v);
+            }
+            detail.extend([(neg / 128).min(255) as u8, (pos / 128).min(255) as u8]);
+        }
+        if cancel.checkpoint().is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("cancelled")
+        }
+        for pair in buf.chunks_exact(2) {
+            let v = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.;
+            sum += v * v;
+            max = max.max(v.abs());
+            samples += 1
+        }
+        let peak = buf
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs() / 129)
+            .max()
+            .unwrap_or(0);
+        let i = peaks.len();
+        if peak < 5 {
+            quiet += 1
+        } else {
+            if quiet >= 10 {
+                silence.push([(i - quiet) as f64 / 20., i as f64 / 20.])
+            }
+            quiet = 0
+        }
+        if peak as f64 > mean * 1.8
+            && peak > 32
+            && beats
+                .last()
+                .is_none_or(|t: &f64| i as f64 / 20. - *t > 0.22)
+        {
+            beats.push(i as f64 / 20.)
+        }
+        mean = mean * 0.9 + peak as f64 * 0.1;
+        peaks.push(peak)
+    }
+    ensure!(child.wait()?.success(), "waveform scan failed");
+    if quiet >= 10 {
+        silence.push([(peaks.len() - quiet) as f64 / 20., m.duration])
+    }
+    result["peak_dbfs"] = json!(20. * max.max(0.000001).log10());
+    result["rms_dbfs"] = json!(10. * (sum / samples.max(1) as f64).max(1e-12).log10());
+    result["waveform_20hz"] = json!(peaks);
+    result["inferred"]["silence"] = json!(silence);
+    result["inferred"]["onsets"] = json!(beats);
+
+    write(&dir.join("wave400.bin"), &detail, true)?;
+    Ok(())
 }
 pub fn transcript(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
     crate::speech::transcribe(s, m, cancel, false)

@@ -35,6 +35,38 @@ pub struct Media {
     pub spherical: bool,
     pub raw: bool,
     pub metadata: Value,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<Observation>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Observation {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub picture: String,
+    pub sound: String,
+    pub tags: Vec<String>,
+    pub view: Map<f64>,
+}
+impl Observation {
+    pub fn text(&self) -> String {
+        format!("{} {} {}", self.picture, self.sound, self.tags.join(" "))
+    }
+}
+impl Media {
+    pub fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || format!(
+                "{} {} {} {} {}",
+                self.name, self.camera, self.bin, self.tags, self.session
+            )
+            .to_lowercase()
+            .contains(query)
+            || self
+                .observations
+                .iter()
+                .any(|o| o.text().to_lowercase().contains(query))
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -381,6 +413,22 @@ impl Project {
                 "invalid or duplicate ID {id}"
             )
         }
+        for m in &self.media {
+            for o in &m.observations {
+                ensure!(
+                    o.from_ms >= 0
+                        && o.to_ms > o.from_ms
+                        && o.to_ms <= (m.duration * 1000.).ceil() as i64
+                        && (!o.picture.trim().is_empty() || !o.sound.trim().is_empty())
+                        && o.view.keys().all(|k| matches!(
+                            k.as_str(),
+                            "yaw" | "pitch" | "roll" | "fov" | "zoom" | "perspective"
+                        )),
+                    "invalid observation for {}",
+                    m.name
+                );
+            }
+        }
         for t in &self.tracks {
             ensure!(
                 matches!(t.kind.as_str(), "audio" | "video" | "title" | "adjustment")
@@ -540,9 +588,86 @@ impl Project {
                     .context("unknown media")?,
                 v,
             )?,
+            "observe" | "forget_observation" => {
+                let m = self
+                    .media
+                    .iter_mut()
+                    .find(|m| m.id == id)
+                    .context("unknown media")?;
+                let note: Observation = serde_json::from_value(v.clone())?;
+                let same = |n: &Observation| {
+                    n.from_ms == note.from_ms && n.to_ms == note.to_ms && n.view == note.view
+                };
+                if op["op"] == "forget_observation" {
+                    let i = m
+                        .observations
+                        .iter()
+                        .position(same)
+                        .context("unknown observation")?;
+                    m.observations.remove(i);
+                } else {
+                    m.observations.retain(|n| !same(n));
+                    m.observations.push(note);
+                    m.observations.sort_by_key(|v| v.from_ms);
+                }
+            }
             "remove_media" => {
                 self.asset(id)?;
                 self.media.retain(|m| m.id != id)
+            }
+            "extract" => {
+                let track = field(op, "track")?;
+                self.unlocked(track)?;
+                let a = number(op, "start")?;
+                let b = number(op, "end")?;
+                ensure!(
+                    a >= 0 && b > a && b <= 1_000_000_000,
+                    "invalid extract interval"
+                );
+                let mut kept = Vec::with_capacity(self.clips.len());
+                for mut x in self.clips.drain(..) {
+                    if x.track != track || x.end() <= a {
+                        kept.push(x);
+                        continue;
+                    }
+                    if x.start >= b {
+                        x.start -= b - a;
+                        kept.push(x);
+                        continue;
+                    }
+                    if x.start < a {
+                        kept.push(x.slice(x.start, a, fps))
+                    }
+                    if x.end() > b {
+                        let mut right = x.slice(b, x.end(), fps);
+                        right.start = a;
+                        if x.start < a {
+                            right.id = uid();
+                            right.link.clear();
+                        }
+                        kept.push(right)
+                    }
+                }
+                self.clips = kept;
+            }
+            "resize" => {
+                let i = self.index(id)?;
+                let c = &self.clips[i];
+                self.unlocked(&c.track)?;
+                let a = number(op, "start")?;
+                let b = number(op, "end")?;
+                ensure!(
+                    a >= 0 && b > a && b <= 1_000_000_000 && (a == c.start || b == c.end()),
+                    "drag one edge at a time"
+                );
+                let mut resized = c.slice(a, b, fps);
+                if resized.source.abs() < 1e-9 {
+                    resized.source = 0.
+                }
+                if c.media.is_empty() || self.asset(&c.media)?.still {
+                    resized.source = c.source
+                }
+                self.clips[i] = resized;
             }
             "broll" => crate::broll::place(self, op)?,
             mode @ ("place" | "append" | "insert" | "overwrite") => {
@@ -640,6 +765,73 @@ impl Project {
         }
         Ok(())
     }
+    /// Nearest edit boundary on the targeted track. A gap counts as an interval.
+    pub fn ripple_to(&self, track: &str, frame: i64, previous: bool) -> Result<(Value, i64)> {
+        self.unlocked(track)?;
+        let edges = self
+            .clips
+            .iter()
+            .filter(|c| c.track == track)
+            .flat_map(|c| [c.start, c.end()]);
+        let (a, b) = if previous {
+            (edges.filter(|&f| f < frame).max().unwrap_or(0), frame)
+        } else {
+            (
+                frame,
+                edges
+                    .filter(|&f| f > frame)
+                    .min()
+                    .context("No next edit on this track")?,
+            )
+        };
+        ensure!(
+            a >= 0
+                && b > a
+                && self
+                    .clips
+                    .iter()
+                    .any(|c| c.track == track && c.end() >= frame),
+            "No edit here on this track"
+        );
+        Ok((json!({"op":"extract","track":track,"start":a,"end":b}), a))
+    }
+
+    pub fn edge_bounds(&self, c: &Clip, left: bool) -> (i64, i64) {
+        let mut lo = if left { 0 } else { c.start + 1 };
+        let mut hi = if left { c.end() - 1 } else { 1_000_000_000 };
+        if let Ok(m) = self.asset(&c.media)
+            && !m.still
+            && c.speed != 0.
+        {
+            let remaining = if left == (c.speed > 0.) {
+                c.source
+            } else {
+                m.duration - c.source - c.len as f64 * c.speed.abs() / self.settings.fps
+            };
+            let extra = (remaining.max(0.) * self.settings.fps / c.speed.abs() + 1e-7)
+                .floor()
+                .min(1e9) as i64;
+            if left {
+                lo = lo.max(c.start - extra)
+            } else {
+                hi = hi.min(c.end() + extra)
+            }
+        }
+        for x in self
+            .clips
+            .iter()
+            .filter(|x| x.track == c.track && x.id != c.id)
+        {
+            if left && x.end() <= c.start {
+                lo = lo.max(x.end())
+            }
+            if !left && x.start >= c.end() {
+                hi = hi.min(x.start)
+            }
+        }
+        (lo, hi)
+    }
+
     pub fn place(
         &self,
         m: &Media,

@@ -27,7 +27,54 @@ impl Editor {
         self.selected.sort_by_key(|id| id != &c.id)
     }
     fn cut(&mut self, action: &str) {
+        if matches!(
+            action,
+            "split" | "ripple" | "previous" | "next" | "delete" | "trim in" | "trim out"
+        ) && self.player.source.is_some()
+        {
+            self.status = "Switch back to Sequence to edit the timeline".into();
+            return;
+        }
         let play = self.player.frame;
+        if matches!(action, "previous" | "next") {
+            match self.p.ripple_to(&self.track, play, action == "previous") {
+                Err(e) => self.status = e.to_string(),
+                Ok((op, at)) => {
+                    let old = self.p.revision;
+                    self.change("apply", vec![op]);
+                    if old != self.p.revision {
+                        self.player.seek(at);
+                        self.selected.clear()
+                    }
+                }
+            }
+            return;
+        }
+        if action == "split" {
+            let active = |c: &&Clip| c.track == self.track && play > c.start && play < c.end();
+            if let Some(c) = self
+                .p
+                .clips
+                .iter()
+                .rev()
+                .filter(active)
+                .find(|c| self.selected.contains(&c.id))
+                .or_else(|| self.p.clips.iter().rev().find(active))
+            {
+                let right = uid();
+                self.change(
+                    "apply",
+                    vec![json!({"op":"split","id":c.id,"frame":play,"new_id":right})],
+                );
+                if self.p.index(&right).is_ok() {
+                    self.selected = vec![right];
+                    self.player.seek(play)
+                }
+            } else {
+                self.status = format!("No clip to split on {}", self.track)
+            }
+            return;
+        }
         let mut ops = vec![];
         let group = uid();
         let mut links = HashMap::new();
@@ -38,6 +85,41 @@ impl Editor {
             .filter(|c| self.selected.contains(&c.id))
             .cloned()
             .collect();
+        if matches!(action, "delete" | "ripple" | "trim in" | "trim out" | "cut") {
+            clips.retain(|c| c.track == self.track);
+        }
+        if action == "cut" && !clips.is_empty() {
+            self.clipboard = clips.clone()
+        }
+        if action == "ripple" && clips.is_empty() {
+            let edge = self.p.clips.iter().filter(|c| c.track == self.track);
+            let a = edge
+                .clone()
+                .filter(|c| c.end() <= play)
+                .map(Clip::end)
+                .max()
+                .unwrap_or(0);
+            let b = edge
+                .clone()
+                .filter(|c| c.start > play)
+                .map(|c| c.start)
+                .min();
+            if let Some(b) = b
+                && !edge.clone().any(|c| c.start <= play && c.end() > play)
+            {
+                let old = self.p.revision;
+                self.change(
+                    "apply",
+                    vec![json!({"op":"extract","track":self.track,"start":a,"end":b})],
+                );
+                if self.p.revision != old {
+                    self.player.seek(a)
+                }
+            } else {
+                self.status = "Select a clip or point to a gap on the targeted track".into()
+            }
+            return;
+        }
         if action == "copy" {
             self.clipboard = clips;
             return;
@@ -54,9 +136,7 @@ impl Editor {
                 links.entry(c.link.clone()).or_insert_with(uid).clone()
             };
             let op = match action {
-                "split" if play > c.start && play < c.end() => {
-                    json!({"op":"split","id":c.id,"frame":play,"new_link":link})
-                }
+                "cut" => json!({"op":"delete","id":c.id}),
                 "trim in" | "trim out" if play > c.start && play < c.end() => {
                     json!({"op":"trim","id":c.id,"start":if action=="trim in"{play}else{c.start},"end":if action=="trim out"{play}else{c.end()}})
                 }
@@ -88,14 +168,34 @@ impl Editor {
             ops.push(op)
         }
         if !ops.is_empty() {
-            self.change("apply", ops)
+            let old = self.p.revision;
+            self.change("apply", ops);
+            if old != self.p.revision && matches!(action, "delete" | "ripple" | "cut") {
+                self.selected.clear();
+                if action == "ripple" {
+                    self.player.seek(min)
+                }
+            }
         }
     }
     pub(super) fn shortcuts(&mut self, ctx: &Context) {
         if ctx.wants_keyboard_input() || !self.dialog.is_empty() {
             return;
         }
-        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        let pressed = |key| {
+            ctx.input(|i| {
+                if matches!(
+                    key,
+                    Key::Q | Key::W | Key::Delete | Key::Backspace | Key::X | Key::K | Key::B
+                ) {
+                    i.events.iter().any(
+                        |e| matches!(e,Event::Key{key:k,pressed:true,repeat:false,..} if *k==key),
+                    )
+                } else {
+                    i.key_pressed(key)
+                }
+            })
+        };
         let mods = ctx.input(|i| i.modifiers);
         if mods.command {
             if pressed(Key::Z) {
@@ -106,6 +206,9 @@ impl Editor {
             }
             if pressed(Key::S) {
                 self.change("checkpoint", vec![])
+            }
+            if pressed(Key::X) {
+                self.cut("cut")
             }
             if pressed(Key::C) {
                 self.cut("copy")
@@ -125,6 +228,32 @@ impl Editor {
             return;
         }
         let f = self.player.frame;
+        if pressed(Key::Escape) {
+            self.drag = None;
+            self.selected.clear()
+        }
+        if pressed(Key::ArrowUp) || pressed(Key::ArrowDown) {
+            let points = self
+                .p
+                .clips
+                .iter()
+                .filter(|c| c.track == self.track)
+                .flat_map(|c| [c.start, c.end()]);
+            if let Some(at) = if pressed(Key::ArrowUp) {
+                points.filter(|&n| n < f).max()
+            } else {
+                points.filter(|&n| n > f).min()
+            } {
+                self.sequence();
+                self.player.seek(at)
+            }
+        }
+        if pressed(Key::Equals) || pressed(Key::Plus) {
+            self.zoom = (self.zoom * 1.5).min(80.)
+        }
+        if pressed(Key::Minus) {
+            self.zoom = (self.zoom / 1.5).max(0.005)
+        }
         if pressed(Key::Space) {
             self.player.toggle()
         }
@@ -161,10 +290,10 @@ impl Editor {
             self.cut("split")
         }
         if pressed(Key::Q) {
-            self.cut("trim in")
+            self.cut("previous")
         }
         if pressed(Key::W) {
-            self.cut("trim out")
+            self.cut("next")
         }
         if pressed(Key::M) {
             self.edit(json!({"op":"marker","value":{"frame":f,"label":format!("Mark {}",self.p.markers.len()+1)}}))
@@ -203,34 +332,140 @@ impl Editor {
             Err(e) => self.status = e.to_string(),
         }
     }
-    fn snap_to(&self, f: i64) -> i64 {
-        let f = f.max(0);
-        if !self.snap {
-            return f;
+
+    fn snap_delta(&self, points: &[i64], ignored: &[String], bypass: bool) -> (i64, Option<i64>) {
+        if !self.snap || bypass {
+            return (0, None);
         }
-        self.p
-            .clips
-            .iter()
-            .filter(|c| !self.selected.contains(&c.id))
-            .flat_map(|c| [c.start, c.end()])
+        let mut best = None;
+        let mut dist = 9.;
+        for edge in [0, self.player.frame]
+            .into_iter()
             .chain(self.p.markers.iter().map(|m| m.frame))
-            .chain([self.player.frame])
-            .min_by_key(|x| x.abs_diff(f))
-            .filter(|x| x.abs_diff(f) as f32 * self.zoom < 8.)
-            .unwrap_or(f)
+            .chain(self.p.range.into_iter().flatten())
+            .chain(
+                self.p
+                    .clips
+                    .iter()
+                    .filter(|c| !ignored.contains(&c.id))
+                    .flat_map(|c| [c.start, c.end()]),
+            )
+        {
+            for &point in points {
+                let d = edge.abs_diff(point) as f32 * self.zoom;
+                if d < dist {
+                    best = Some((edge - point, Some(edge)));
+                    dist = d
+                }
+            }
+        }
+        best.unwrap_or((0, None))
     }
+    fn bar(&mut self, ui: &mut Ui) {
+        let controls = |ui: &mut Ui| {
+            ui.colored_label(
+                MINT,
+                RichText::new(format!("TARGET  {}", self.track)).strong(),
+            )
+            .on_hover_text(
+                "Click a track name to target only that track for cuts and ripple edits.",
+            );
+            ui.separator();
+            for (name, action, help) in [
+                ("Split", "split", "Ctrl / Cmd + K   •   Add edit on target"),
+                (
+                    "Q  Ripple left",
+                    "previous",
+                    "Remove from previous edit to playhead",
+                ),
+                (
+                    "W  Ripple right",
+                    "next",
+                    "Remove from playhead to next edit",
+                ),
+                (
+                    "Ripple",
+                    "ripple",
+                    "Shift + Delete   •   Close the selected clip or gap",
+                ),
+            ] {
+                if ui.button(name).on_hover_text(help).clicked() {
+                    self.cut(action)
+                }
+            }
+            ui.menu_button("Edit", |ui| {
+                for a in [
+                    "trim in",
+                    "trim out",
+                    "cut",
+                    "copy",
+                    "paste",
+                    "duplicate",
+                    "delete",
+                    "group",
+                    "ungroup",
+                    "link",
+                    "unlink",
+                    "toggle",
+                ] {
+                    if ui.button(a).clicked() {
+                        self.cut(a);
+                        ui.close_menu()
+                    }
+                }
+            });
+            ui.menu_button("+ Track",|ui|{
+                for k in ["video","audio","title","adjustment"]{
+                    if ui.button(k).clicked(){
+                        self.edit(json!({"op":"add_track","value":{"kind":k,"name":format!("{} {}",k,self.p.tracks.len()+1)}}));ui.close_menu()
+                    }
+                }
+            });
+            ui.toggle_value(&mut self.snap, "Snap")
+                .on_hover_text("S   •   Hold Shift while dragging to bypass snapping");
+            ui.toggle_value(&mut self.linked, "Link").on_hover_text(
+                "Move linked clips together. Edges, cuts and ripple edits stay on the target.",
+            );
+            ui.add(
+                Slider::new(&mut self.zoom, 0.005..=80.)
+                    .logarithmic(true)
+                    .show_value(false)
+                    .text("Zoom"),
+            );
+            if ui.button("Fit").clicked() {
+                self.zoom = ((ui.max_rect().width() - GUTTER - 35.) / self.p.end().max(1) as f32)
+                    .clamp(0.005, 80.);
+                self.scroll_x = Some(0.);
+            }
+            if let Some([a, b]) = self.p.range
+                && ui.button(format!("{a} – {b} ×")).clicked()
+            {
+                self.edit(json!({"op":"range","value":null}))
+            }
+        };
+        ui.horizontal_wrapped(controls);
+    }
+
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui|{
- label(ui,"SEQUENCE");ui.separator();
- for (s,a)in [("Split","split"),("Trim in","trim in"),("Trim out","trim out"),("Ripple","ripple")]{if ui.button(s).clicked(){self.cut(a)}}
- ui.menu_button("Edit",|ui|{for a in ["copy","paste","duplicate","delete","group","ungroup","link","unlink","toggle"]{if ui.button(a).clicked(){self.cut(a);ui.close_menu()}}});
- ui.menu_button("+ Track",|ui|{for k in ["video","audio","title","adjustment"]{if ui.button(k).clicked(){self.edit(json!({"op":"add_track","value":{"kind":k,"name":format!("{} {}",k,self.p.tracks.len()+1)}}));ui.close_menu()}}});
- ui.toggle_value(&mut self.snap,"Snap");ui.toggle_value(&mut self.linked,"Link");
- ui.add(Slider::new(&mut self.zoom,0.005..=40.).logarithmic(true).show_value(false).text("Zoom"));
- if let Some([a,b])=self.p.range{if ui.button(format!("{} – {} ×",a,b)).clicked(){self.edit(json!({"op":"range","value":null}))}}
- });
+        self.bar(ui);
         let fps = self.p.settings.fps;
         let z = self.zoom;
+        let last_z = ui.data_mut(|d| d.get_temp::<f32>(Id::new("sequence_zoom")));
+        if last_z.is_some_and(|v| v != z) && self.scroll_x.is_none() {
+            self.scroll_x = Some(
+                (self.player.frame as f32 * z - (ui.available_width() - GUTTER) * 0.4).max(0.),
+            );
+        }
+        ui.data_mut(|d| d.insert_temp(Id::new("sequence_zoom"), z));
+        let (overview, navigate) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 12.), Sense::click_and_drag());
+        let navigate = navigate
+            .on_hover_cursor(CursorIcon::Grab)
+            .on_hover_text("Drag to pan the visible section of the sequence");
+        let (head, ruler) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 29.), Sense::click_and_drag());
+        let head_paint = ui.painter().clone();
+        head_paint.rect_filled(head, 0., Color32::from_rgb(16, 19, 24));
         let mut tracks: Vec<_> = self
             .p
             .tracks
@@ -240,217 +475,377 @@ impl Editor {
             .chain(self.p.tracks.iter().filter(|t| t.kind == "audio"))
             .cloned()
             .collect();
-        let height = tracks.iter().map(|t| t.height).sum::<f32>() + 28.;
-        let width =
-            (self.p.end().max(self.player.frame) as f32 * z + 600.).max(ui.available_width());
-        let mut action = None;
-        let mut patch_track = None;
+        let height = tracks.iter().map(|t| t.height).sum::<f32>() + 3.;
+        let mut width = (self.p.end().max(self.player.frame) as f32 * z + GUTTER + 500.)
+            .max(ui.available_width() - 14.);
+        if self.drag.is_some() || DragAndDrop::has_payload_of_type::<String>(ui.ctx()) {
+            let offset = self.scroll_x.unwrap_or_else(|| {
+                ui.data(|d| d.get_temp::<f32>(Id::new("sequence_offset")))
+                    .unwrap_or(0.)
+            });
+            width = width.max(offset + ui.available_width() + 240.);
+        }
         let mut seek = None;
+        let mut patch_track = None;
         let mut selection = None;
-        let mut place = None;
+        let mut action = None;
+        let mut drop_media = None;
         let mut ops = vec![];
-        let mut draw_tracks = |ui: &mut Ui, view: Rect| {
+        let mut moved = None;
+        let mut area = ScrollArea::both()
+            .id_salt(("tracks", &self.store.as_ref().unwrap().0))
+            .drag_to_scroll(false)
+            .auto_shrink([false, false]);
+        if let Some(offset) = self.scroll_x.take() {
+            area = area.horizontal_scroll_offset(offset)
+        }
+        let draw = |ui: &mut Ui, view: Rect| {
             let (all, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-            let x0 = all.left() + 132.;
-            let y0 = all.top();
-            let painter = ui.painter().clone();
-            painter.rect_filled(all, 0., BASE);
-            let ruler = Rect::from_min_size(pos2(x0, y0), vec2(width - 132., 26.));
-            let response = ui.interact(ruler, Id::new("ruler"), Sense::click_and_drag());
-            if response.clicked() || response.dragged() {
-                if let Some(p) = response.interact_pointer_pos() {
-                    seek = Some(((p.x - x0) / z).round() as i64)
+            ui.data_mut(|d| d.insert_temp(Id::new("sequence_offset"), view.left()));
+            let x0 = all.left() + GUTTER;
+            let x_at = |f: i64| x0 + f as f32 * z;
+            let frame_at = |x: f32| ((x - x0) / z).round().max(0.) as i64;
+            let mut clip_rect = ui.clip_rect().intersect(view.translate(all.min.to_vec2()));
+            let left = all.left() + view.left();
+            let rail = Rect::from_min_max(overview.min + vec2(GUTTER, 0.), overview.max);
+            head_paint.rect_filled(rail, 3., BASE);
+            let total = (width - GUTTER).max(1.);
+            let shown = (view.width() - GUTTER).max(1.);
+            let thumb_w = (rail.width() * shown / total).clamp(18., rail.width().max(18.));
+            let travel = (rail.width() - thumb_w).max(1.);
+            let extent = (total - shown).max(0.);
+            let thumb = Rect::from_min_size(
+                pos2(
+                    rail.left() + view.left() / extent.max(1.) * travel,
+                    rail.top(),
+                ),
+                vec2(thumb_w, rail.height()),
+            );
+            head_paint.rect_filled(
+                thumb,
+                3.,
+                if navigate.hovered() || navigate.dragged() {
+                    MINT
+                } else {
+                    Color32::from_rgb(107, 126, 148)
+                },
+            );
+            head_paint.vline(
+                rail.left() + self.player.frame as f32 * z / total * rail.width(),
+                rail.y_range(),
+                Stroke::new(2_f32, CORAL),
+            );
+            if (navigate.clicked() || navigate.dragged())
+                && let Some(pt) = navigate.interact_pointer_pos()
+            {
+                let key = navigate.id.with("grip");
+                let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pt);
+                if navigate.drag_started() || navigate.clicked() {
+                    let grip = if thumb.contains(origin) {
+                        origin.x - thumb.left()
+                    } else {
+                        thumb_w / 2.
+                    };
+                    ui.data_mut(|d| d.insert_temp(key, grip));
                 }
+                let grip = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(thumb_w / 2.);
+                self.scroll_x = Some(((pt.x - rail.left() - grip) / travel).clamp(0., 1.) * extent);
+                ui.ctx().request_repaint()
             }
-            let step = (90. / (z * fps as f32)).ceil().max(1.);
-            let spacing = step * z * fps as f32;
-            for i in (view.left() / spacing) as i32..=(view.right() / spacing) as i32 + 1 {
-                let x = x0 + i as f32 * spacing;
-                painter.text(
-                    pos2(x + 4., y0 + 6.),
+            clip_rect.min.x = left + GUTTER;
+            let painter = ui.painter().with_clip_rect(clip_rect);
+            let mut ticks = head;
+            ticks.min.x = left + GUTTER;
+            ticks.max.x = clip_rect.right();
+            let tick = head_paint.with_clip_rect(ticks);
+            let px = x_at(self.player.frame);
+            let display = tc(self.player.frame, fps);
+            head_paint.text(
+                head.left_center() + vec2(10., 0.),
+                Align2::LEFT_CENTER,
+                display,
+                FontId::monospace(15.),
+                MINT,
+            );
+            if (ruler.clicked() || ruler.dragged() || ruler.is_pointer_button_down_on())
+                && let Some(pt) = ruler.interact_pointer_pos()
+                && pt.x >= ticks.left()
+            {
+                seek = Some(frame_at(pt.x));
+            }
+            let step = if z * fps as f32 > 100. {
+                (88. / z).ceil().max(1.)
+            } else {
+                (100. / (z * fps as f32)).ceil() * fps as f32
+            };
+            let spacing = step * z;
+            let grid_start = (view.left() / spacing).floor() as i64;
+            let grid_end = (view.right() / spacing).ceil() as i64;
+            for i in grid_start..=grid_end {
+                let f = (i as f32 * step).round() as i64;
+                let x = x_at(f);
+                tick.text(
+                    pos2(x + 4., head.top() + 2.),
                     Align2::LEFT_TOP,
-                    tc((i as f64 * step as f64 * fps).round() as i64, fps),
-                    FontId::monospace(10.),
+                    tc(f, fps),
+                    FontId::monospace(11.),
                     DIM,
                 );
-                painter.vline(x, all.y_range(), Stroke::new(1_f32, Color32::from_gray(48)));
+                tick.vline(
+                    x,
+                    head.bottom() - 10.0..=head.bottom(),
+                    Stroke::new(1_f32, DIM),
+                );
+                for j in 1..5 {
+                    tick.vline(
+                        x + spacing * j as f32 / 5.,
+                        head.bottom() - 4.0..=head.bottom(),
+                        Stroke::new(1_f32, Color32::from_gray(115)),
+                    );
+                }
             }
             if let Some([a, b]) = self.p.range {
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        pos2(x0 + a as f32 * z, y0),
-                        pos2(x0 + b as f32 * z, y0 + 4.),
-                    ),
+                tick.rect_filled(
+                    Rect::from_min_max(pos2(x_at(a), head.top()), pos2(x_at(b), head.top() + 3.)),
                     0.,
                     MINT,
                 );
             }
             for m in &self.p.markers {
-                let x = x0 + m.frame as f32 * z;
-                painter.circle_filled(pos2(x, y0 + 20.), 4., Color32::GOLD);
+                tick.circle_filled(pos2(x_at(m.frame), head.bottom() - 5.), 4., Color32::GOLD);
             }
-            let mut y = y0 + 26.;
-            let mut rows = vec![];
-            for t in &tracks {
-                rows.push((y, y + t.height, t.id.clone()));
-                y += t.height
-            }
+            let mut y = all.top();
+            let rows: Vec<_> = tracks
+                .iter()
+                .map(|t| {
+                    let r = Rect::from_min_size(pos2(x0, y), vec2(width - GUTTER, t.height - 2.));
+                    y += t.height;
+                    (t.clone(), r)
+                })
+                .collect();
+            let pointer = ui.ctx().pointer_latest_pos();
+            let released = ui.input(|i| i.pointer.primary_released());
+            let bypass = ui.input(|i| i.modifiers.shift);
             for (i, t) in tracks.iter_mut().enumerate() {
-                let y = rows[i].0;
-                let row = Rect::from_min_size(pos2(x0, y), vec2(width - 132., t.height - 2.));
+                let row = rows[i].1;
+                if !ui.is_rect_visible(row) {
+                    continue;
+                }
+                let active = self.track == t.id;
                 painter.rect_filled(
                     row,
                     0.,
-                    if self.track == t.id {
-                        Color32::from_rgb(36, 42, 52)
+                    if active {
+                        Color32::from_rgb(34, 43, 54)
                     } else {
-                        PANEL
+                        Color32::from_rgb(22, 25, 31)
                     },
                 );
-                let bg = ui.interact(row, Id::new(("lane", &t.id)), Sense::click());
+                for k in grid_start..=grid_end {
+                    painter.vline(
+                        x0 + k as f32 * spacing,
+                        row.y_range(),
+                        Stroke::new(1_f32, Color32::from_white_alpha(15)),
+                    );
+                }
+                let bg = ui.interact(
+                    row.intersect(clip_rect),
+                    Id::new(("lane", &t.id)),
+                    Sense::click(),
+                );
                 if bg.clicked() {
                     self.track = t.id.clone();
                     self.selected.clear();
-                    seek = bg
-                        .interact_pointer_pos()
-                        .map(|p| ((p.x - x0) / z).round() as i64)
-                }
-                if let Some(id) = bg.dnd_release_payload::<String>() {
-                    let x = ui.ctx().pointer_latest_pos().unwrap_or_default().x;
-                    place = Some((
-                        (*id).clone(),
-                        t.id.clone(),
-                        self.snap_to(((x - x0) / z).round() as i64),
-                    ))
+                    seek = bg.interact_pointer_pos().map(|p| frame_at(p.x))
                 }
                 for c in self.p.clips.iter().filter(|c| c.track == t.id) {
                     let r = Rect::from_min_size(
-                        pos2(x0 + c.start as f32 * z, y + 2.),
-                        vec2((c.len as f32 * z - 1.).max(2.), t.height - 6.),
+                        pos2(x_at(c.start), row.top() + 2.),
+                        vec2((c.len as f32 * z - 1.).max(2.), row.height() - 4.),
                     );
-                    if !ui.is_rect_visible(r) {
+                    if !r.intersects(clip_rect) {
                         continue;
                     }
-                    let resp = ui.interact(r, Id::new(("clip", &c.id)), Sense::click_and_drag());
+                    let resp = ui.interact(
+                        r.intersect(clip_rect),
+                        Id::new(("clip", &c.id)),
+                        Sense::click_and_drag(),
+                    );
                     let selected = self.selected.contains(&c.id);
                     let fill = if c.disabled {
-                        Color32::DARK_GRAY
+                        Color32::from_gray(49)
                     } else {
                         match t.kind.as_str() {
-                            "audio" => Color32::from_rgb(37, 105, 90),
-                            "title" => Color32::from_rgb(144, 88, 57),
-                            "adjustment" => Color32::from_rgb(104, 76, 142),
-                            _ => Color32::from_rgb(49, 86, 131),
+                            "audio" => Color32::from_rgb(16, 76, 68),
+                            "title" => Color32::from_rgb(129, 72, 39),
+                            "adjustment" => Color32::from_rgb(81, 55, 126),
+                            _ => Color32::from_rgb(34, 76, 125),
                         }
                     };
-                    let paint = painter.with_clip_rect(r.intersect(ui.clip_rect()));
-                    paint.rect_filled(r, 4., fill);
+                    let paint = painter.with_clip_rect(r.intersect(clip_rect));
+                    paint.rect_filled(r, 2., fill);
                     let m = self.p.asset(&c.media).ok();
-                    if let Some(m) = m {
-                        if t.kind == "audio" {
-                            if let Some(wave) = self.assets.waves.get(&m.id) {
-                                let a = r.left().max(ui.clip_rect().left()) as i32;
-                                let b = r.right().min(ui.clip_rect().right()) as i32;
-                                for x in (a..b).step_by(2) {
-                                    let k = (x as f32 - r.left()) as f64 / z as f64;
-                                    let sec = c.source
-                                        + (if c.speed < 0. { c.len as f64 - k } else { k })
-                                            * c.speed.abs()
-                                            / fps;
-                                    let amp = *wave.get((sec * 20.) as usize).unwrap_or(&0) as f32
-                                        / 255.
-                                        * r.height()
-                                        * 0.42;
-                                    paint.vline(
-                                        x as f32,
-                                        r.center().y - amp..=r.center().y + amp,
-                                        Stroke::new(1_f32, MINT),
-                                    );
-                                }
-                            }
-                        } else if let Some(tex) = self.assets.textures.get(&m.id) {
-                            let h = r.height() - 18.;
-                            paint.image(
-                                tex.id(),
-                                Rect::from_min_size(
-                                    r.min + vec2(1., 17.),
-                                    vec2(h * tex.aspect_ratio(), h),
-                                ),
-                                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                                Color32::WHITE,
+                    let visible = r.intersect(clip_rect);
+                    if t.kind == "audio" {
+                        if let Some(wave) = self.assets.waves.get(&c.media) {
+                            let body = Rect::from_min_max(
+                                pos2(r.left(), r.top() + if r.height() > 37. { 17. } else { 0. }),
+                                r.max,
                             );
+                            let center = body.center().y;
+                            paint.hline(
+                                visible.x_range(),
+                                center,
+                                Stroke::new(1_f32, Color32::from_white_alpha(85)),
+                            );
+                            let time = |x: f32| {
+                                let k = ((x - r.left()) / z).clamp(0., c.len as f32) as f64;
+                                c.source
+                                    + if c.speed < 0. { c.len as f64 - k } else { k }
+                                        * c.speed.abs()
+                                        / fps
+                            };
+                            for x in visible.left().floor() as i32..visible.right().ceil() as i32 {
+                                let (neg, pos) = wave.peaks(time(x as f32), time(x as f32 + 1.));
+                                let scale = body.height() * 0.46;
+                                paint.vline(
+                                    x as f32,
+                                    center - pos * scale..=center + neg * scale,
+                                    Stroke::new(
+                                        1_f32,
+                                        if c.disabled {
+                                            DIM
+                                        } else {
+                                            Color32::from_rgb(133, 246, 206)
+                                        },
+                                    ),
+                                );
+                            }
                         }
+                    } else if let Some(tex) = self.assets.textures.get(&c.media) {
+                        let h = (r.height() - 18.).max(1.);
+                        paint.image(
+                            tex.id(),
+                            Rect::from_min_size(
+                                r.min + vec2(1., 17.),
+                                vec2(h * tex.aspect_ratio(), h),
+                            ),
+                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                            Color32::WHITE,
+                        );
                     }
-                    paint.text(
-                        r.min + vec2(6., 3.),
-                        Align2::LEFT_TOP,
-                        m.map_or(
-                            if c.text.is_empty() {
-                                "Adjustment"
-                            } else {
-                                &c.text
-                            },
-                            |m| m.name.as_str(),
-                        ),
-                        FontId::proportional(12.),
-                        Color32::WHITE,
+                    let name = m.map_or(
+                        if c.text.is_empty() {
+                            "Adjustment"
+                        } else {
+                            &c.text
+                        },
+                        |m| m.name.as_str(),
                     );
+                    if t.kind != "audio" || r.height() > 37. {
+                        paint.rect_filled(
+                            Rect::from_min_size(r.min, vec2(r.width(), 17.)),
+                            0.,
+                            Color32::from_black_alpha(76),
+                        );
+                        paint.text(
+                            visible.min + vec2(7., 2.),
+                            Align2::LEFT_TOP,
+                            name,
+                            FontId::proportional(12.),
+                            Color32::WHITE,
+                        );
+                    }
+                    let part = |x: f32| {
+                        let edge = (r.width() * 0.24).min(8.);
+                        if x <= r.left() + edge {
+                            Part::In
+                        } else if x >= r.right() - edge {
+                            Part::Out
+                        } else {
+                            Part::Move
+                        }
+                    };
                     if selected || resp.hovered() {
                         paint.rect_stroke(
                             r,
-                            4.,
+                            2.,
                             Stroke::new(
                                 if selected { 2_f32 } else { 1_f32 },
-                                if selected { MINT } else { DIM },
+                                if selected && active {
+                                    Color32::WHITE
+                                } else {
+                                    MINT
+                                },
                             ),
                             StrokeKind::Inside,
                         );
+                        if !t.locked && r.width() > 12. {
+                            for x in [r.left() + 3., r.right() - 3.] {
+                                paint.vline(
+                                    x,
+                                    r.center().y - 7.0..=r.center().y + 7.,
+                                    Stroke::new(2_f32, Color32::WHITE),
+                                );
+                            }
+                        }
                     }
-                    if resp.clicked() || resp.drag_started() && !selected {
+                    if resp.hovered()
+                        && let Some(pos) = pointer
+                    {
+                        ui.ctx().set_cursor_icon(if t.locked {
+                            CursorIcon::NotAllowed
+                        } else if part(pos.x) == Part::Move {
+                            CursorIcon::Grab
+                        } else {
+                            CursorIcon::ResizeHorizontal
+                        })
+                    }
+                    if resp.clicked() {
                         selection = Some((
                             c.clone(),
                             ui.input(|i| i.modifiers.shift || i.modifiers.command),
                         ))
                     }
-                    if resp.dragged() || resp.drag_stopped() {
-                        let drag_id = resp.id.with("total_motion");
-                        let delta = if resp.drag_stopped() {
-                            ui.data_mut(|d| d.remove_temp::<Vec2>(drag_id))
-                                .unwrap_or_default()
-                        } else {
-                            let motion = resp.drag_motion();
-                            ui.data_mut(|d| {
-                                let sum = d.get_temp::<Vec2>(drag_id).unwrap_or_default() + motion;
-                                d.insert_temp(drag_id, sum);
-                                sum
-                            })
-                        };
-                        let at = self.snap_to(c.start + (delta.x / z).round() as i64);
-                        let shift = at - c.start;
-                        painter.rect_stroke(
-                            r.translate(vec2(shift as f32 * z, delta.y)),
-                            3.,
-                            Stroke::new(2_f32, MINT),
-                            StrokeKind::Inside,
-                        );
-                        if resp.drag_stopped() {
-                            let py = resp
-                                .interact_pointer_pos()
-                                .map_or(r.center().y + delta.y, |p| p.y);
-                            let target = rows
-                                .iter()
-                                .find(|(a, b, _)| py >= *a && py < *b)
-                                .map_or(&c.track, |t| &t.2);
-                            for x in self.p.clips.iter().filter(|x| {
-                                x.id == c.id || selected && self.selected.contains(&x.id)
-                            }) {
-                                ops.push(json!({"op":"move","id":x.id,"start":x.start+shift,"track":if x.track==c.track{target}else{&x.track}}))
-                            }
+                    if !t.locked
+                        && resp.drag_started_by(PointerButton::Primary)
+                        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                    {
+                        let mode = part(origin.x);
+                        if mode != Part::Move
+                            || !selected
+                            || self.track != c.track
+                            || ui.input(|i| i.modifiers.alt)
+                        {
+                            selection = Some((c.clone(), false))
                         }
+                        self.player.stop();
+                        self.drag = Some(Drag {
+                            id: c.id.clone(),
+                            mode,
+                            origin: origin.x - x0,
+                            revision: self.p.revision,
+                        });
                     }
                     resp.context_menu(|ui| {
-                        for a in ["split", "duplicate", "toggle", "unlink", "ripple", "delete"] {
-                            if ui.button(a).clicked() {
+                        for a in [
+                            "split",
+                            "previous",
+                            "next",
+                            "duplicate",
+                            "toggle",
+                            "unlink",
+                            "ripple",
+                            "delete",
+                        ] {
+                            if ui
+                                .button(match a {
+                                    "previous" => "Ripple left to playhead",
+                                    "next" => "Ripple right from playhead",
+                                    _ => a,
+                                })
+                                .clicked()
+                            {
                                 selection = Some((c.clone(), false));
                                 action = Some(a);
                                 ui.close_menu()
@@ -458,41 +853,243 @@ impl Editor {
                         }
                     });
                 }
-                let left =
-                    Rect::from_min_size(pos2(all.left() + view.left(), y), vec2(131., t.height));
-                painter.rect_filled(left, 0., PANEL);
-                let mut buttons = |ui: &mut Ui| {
+                let header =
+                    Rect::from_min_size(pos2(left, row.top()), vec2(GUTTER - 1., row.height()));
+                ui.painter().rect_filled(
+                    header,
+                    0.,
+                    if active {
+                        Color32::from_rgb(40, 64, 72)
+                    } else {
+                        Color32::from_rgb(32, 36, 44)
+                    },
+                );
+                if active {
+                    ui.painter().vline(
+                        header.left() + 2.,
+                        header.y_range(),
+                        Stroke::new(3_f32, MINT),
+                    );
+                }
+                ui.scope_builder(UiBuilder::new().max_rect(header.shrink(4.)).id_salt(("header",&t.id)),|ui|{
+                    ui.set_clip_rect(ui.clip_rect().intersect(header));
+                    ui.spacing_mut().item_spacing.x=3.;
+                    ui.spacing_mut().button_padding=vec2(5.,2.);
                     ui.horizontal(|ui|{
- if ui.selectable_label(self.track==t.id,&t.name).clicked(){self.track=t.id.clone()}
- let mut changed=ui.toggle_value(&mut t.locked,"L").on_hover_text("Lock").changed();
- if t.kind=="audio"{changed|=ui.toggle_value(&mut t.mute,"M").changed();changed|=ui.toggle_value(&mut t.solo,"S").changed()}else{changed|=ui.toggle_value(&mut t.hidden,"H").on_hover_text("Hide").changed()}
- if changed{patch_track=Some(json!({"op":"track","id":t.id,"value":{"locked":t.locked,"hidden":t.hidden,"mute":t.mute,"solo":t.solo}}))}
- });
-                };
-                ui.scope_builder(UiBuilder::new().max_rect(left.shrink(3.)), &mut buttons);
+                        let name=RichText::new(&t.name).strong().color(if active{MINT}else{Color32::WHITE});
+                        if ui.add_sized([78.,22.],Button::new(name).truncate().selected(active)).on_hover_text(format!("Target {} for cuts and ripple edits",t.name)).clicked(){
+                            self.track=t.id.clone();self.selected.clear();self.sequence();
+                        }
+                        let mut changed=ui.toggle_value(&mut t.locked,"L").on_hover_text("Lock").changed();
+                        if t.kind=="audio"{
+                            changed|=ui.toggle_value(&mut t.mute,"M").on_hover_text("Mute").changed();
+                            changed|=ui.toggle_value(&mut t.solo,"S").on_hover_text("Solo").changed();
+                        }else{changed|=ui.toggle_value(&mut t.hidden,"H").on_hover_text("Hide").changed()}
+                        if changed{patch_track=Some(json!({"op":"track","id":t.id,"value":{"locked":t.locked,"hidden":t.hidden,"mute":t.mute,"solo":t.solo}}))}
+                    });
+                    if header.height()>48.{ui.small(RichText::new(format!("{}   {}",t.kind.to_uppercase(),if t.locked{"LOCKED"}else if active{"TARGET"}else{""})).color(DIM));}
+                });
             }
-            let x = x0 + self.player.frame as f32 * z;
-            painter.vline(x, all.y_range(), Stroke::new(1.5_f32, CORAL));
-            painter.circle_filled(pos2(x, y0 + 3.), 4., CORAL);
+            if let Some((c, multi)) = selection.take() {
+                self.select(&c, multi);
+                if ui.input(|i| i.modifiers.alt) {
+                    self.selected = vec![c.id]
+                }
+            }
+            let ghost = |track: &str, start: i64, end: i64, valid: bool| {
+                if let Some((_, row)) = rows.iter().find(|(t, _)| t.id == track) {
+                    let rect = Rect::from_min_max(
+                        pos2(x_at(start), row.top() + 1.),
+                        pos2(x_at(end), row.bottom() - 1.),
+                    );
+                    let color = if valid { MINT } else { CORAL };
+                    painter.rect_filled(rect, 2., color.gamma_multiply(0.32));
+                    painter.rect_stroke(rect, 2., Stroke::new(2_f32, color), StrokeKind::Inside);
+                    painter.with_clip_rect(rect.intersect(clip_rect)).text(
+                        rect.left_center() + vec2(7., 0.),
+                        Align2::LEFT_CENTER,
+                        format!("{}   ·   {}f", tc(start, fps), end - start),
+                        FontId::monospace(12.),
+                        Color32::WHITE,
+                    );
+                }
+            };
+            let mut guide = None;
+            let payload = DragAndDrop::payload::<String>(ui.ctx());
+            if let Some(pt) = pointer
+                && clip_rect.contains(pt)
+            {
+                let lane = rows
+                    .iter()
+                    .find(|(_, r)| pt.y >= r.top() && pt.y < r.bottom() + 2.);
+                if self.drag.is_some() || payload.is_some() {
+                    let dir = if pt.x < clip_rect.left() + 25. {
+                        -1.
+                    } else if pt.x > clip_rect.right() - 25. {
+                        1.
+                    } else {
+                        0.
+                    };
+                    if !released
+                        && (payload.is_some()
+                            || self.drag.as_ref().is_some_and(|d| d.mode == Part::Move))
+                    {
+                        if pt.y < clip_rect.top() + 14. && view.top() > 0. {
+                            ui.scroll_with_delta(vec2(0., 8.));
+                            ui.ctx().request_repaint()
+                        }
+                        if pt.y > clip_rect.bottom() - 14. && view.bottom() < height {
+                            ui.scroll_with_delta(vec2(0., -8.));
+                            ui.ctx().request_repaint()
+                        }
+                    }
+                    if dir != 0. && !released {
+                        self.scroll_x = Some((view.left() + dir * 12.).max(0.));
+                        ui.ctx().request_repaint()
+                    }
+                }
+                if let Some(id) = payload
+                    && let Some((target, _)) = lane
+                    && let Ok(m) = self.p.asset(&id)
+                {
+                    let len = (m.duration * fps).round().max(1.) as i64;
+                    let raw = frame_at(pt.x);
+                    let (delta, g) = self.snap_delta(&[raw, raw + len], &[], bypass);
+                    let at = if self.mode == "append" {
+                        self.p
+                            .clips
+                            .iter()
+                            .filter(|x| x.track == target.id)
+                            .map(Clip::end)
+                            .max()
+                            .unwrap_or(0)
+                    } else {
+                        (raw + delta).max(0)
+                    };
+                    guide = if self.mode == "append" { Some(at) } else { g };
+                    let plans = self.p.place(m, &target.id, at, &self.mode, self.linked);
+                    let valid = plans.is_ok()
+                        && !target.locked
+                        && match target.kind.as_str() {
+                            "video" => m.width > 0,
+                            "audio" => m.audio,
+                            _ => false,
+                        };
+                    if let Ok(plan) = plans {
+                        for op in plan {
+                            if let Ok(c) = serde_json::from_value::<Clip>(op["value"].clone()) {
+                                ghost(&c.track, c.start, c.end(), valid);
+                            }
+                        }
+                    }
+                    if released {
+                        DragAndDrop::clear_payload(ui.ctx());
+                        if valid {
+                            drop_media = Some((id.to_string(), target.id.clone(), at))
+                        } else {
+                            self.status = "Choose a compatible, unlocked track".into()
+                        }
+                    }
+                } else if let Some(drag) = &self.drag
+                    && drag.revision == self.p.revision
+                    && let Ok(index) = self.p.index(&drag.id)
+                {
+                    let c = &self.p.clips[index];
+                    let delta = ((pt.x - x0 - drag.origin) / z).round() as i64;
+                    if drag.mode != Part::Move {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        let before = drag.mode == Part::In;
+                        let original = if before { c.start } else { c.end() };
+                        let (lo, hi) = self.p.edge_bounds(c, before);
+                        let raw = original + delta;
+                        let (snap, g) =
+                            self.snap_delta(&[raw], std::slice::from_ref(&c.id), bypass);
+                        let at = (raw + snap).clamp(lo, hi);
+                        guide = g.filter(|&v| v == at);
+                        let (a, b) = if before { (at, c.end()) } else { (c.start, at) };
+                        ghost(&c.track, a, b, true);
+                        painter.vline(x_at(at), clip_rect.y_range(), Stroke::new(1_f32, MINT));
+                        if released && at != original {
+                            ops.push(json!({"op":"resize","id":c.id,"start":a,"end":b}))
+                        }
+                    } else if let Some((target, _)) = lane {
+                        let moving: Vec<_> = self
+                            .p
+                            .clips
+                            .iter()
+                            .filter(|x| x.id == c.id || self.selected.contains(&x.id))
+                            .collect();
+                        let min = moving.iter().map(|x| x.start).min().unwrap_or(c.start);
+                        let (snap, g) = self.snap_delta(
+                            &[c.start + delta, c.end() + delta],
+                            &self.selected,
+                            bypass,
+                        );
+                        let shift = (delta + snap).max(-min);
+                        guide = g.filter(|_| shift == delta + snap);
+                        let mut valid = true;
+                        for x in &moving {
+                            let old = self.p.track(&x.track).unwrap();
+                            let dest = if x.track == c.track { target } else { old };
+                            valid &= !old.locked && !dest.locked && old.kind == dest.kind;
+                        }
+                        ui.ctx().set_cursor_icon(if valid {
+                            CursorIcon::Grabbing
+                        } else {
+                            CursorIcon::NotAllowed
+                        });
+                        for x in &moving {
+                            let dest = if x.track == c.track {
+                                &target.id
+                            } else {
+                                &x.track
+                            };
+                            ghost(dest, x.start + shift, x.end() + shift, valid);
+                            if released && valid && (shift != 0 || dest != &x.track) {
+                                ops.push(json!({"op":"move","id":x.id,"start":x.start+shift,"track":dest}));
+                            }
+                        }
+                        if released && valid {
+                            moved = Some(target.id.clone())
+                        }
+                    }
+                }
+            }
+            if released || !ui.input(|i| i.pointer.primary_down()) {
+                self.drag = None
+            }
+            if let Some(f) = guide {
+                painter.vline(x_at(f), clip_rect.y_range(), Stroke::new(1.5_f32, MINT));
+            }
+            painter.vline(px, clip_rect.y_range(), Stroke::new(1.5_f32, CORAL));
+            tick.vline(px, head.y_range(), Stroke::new(1.5_f32, CORAL));
+            tick.circle_filled(pos2(px, head.bottom() - 5.), 5., CORAL);
+            if self.player.playing
+                && self.player.source.is_none()
+                && !navigate.dragged()
+                && (px < ticks.left() || px > ticks.right())
+            {
+                self.scroll_x = Some((self.player.frame as f32 * z - ticks.width() * 0.2).max(0.));
+            }
         };
-        ScrollArea::both()
-            .id_salt("tracks")
-            .auto_shrink([false, false])
-            .show_viewport(ui, &mut draw_tracks);
+        area.show_viewport(ui, draw);
         if let Some(op) = patch_track {
             self.edit(op)
-        }
-        if let Some((c, multi)) = selection {
-            self.select(&c, multi)
         }
         if let Some(f) = seek {
             self.sequence();
             self.player.seek(f)
         }
         if !ops.is_empty() {
-            self.change("apply", ops)
+            let old = self.p.revision;
+            self.change("apply", ops);
+            if old != self.p.revision
+                && let Some(id) = moved
+            {
+                self.track = id
+            }
         }
-        if let Some((id, t, f)) = place {
+        if let Some((id, t, f)) = drop_media {
             self.place(&id, &t, f)
         }
         if let Some(a) = action {
@@ -500,4 +1097,55 @@ impl Editor {
         }
     }
 }
+const GUTTER: f32 = 168.;
 use eframe::egui::Key;
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    In,
+    Out,
+    Move,
+}
+pub(super) struct Drag {
+    id: String,
+    mode: Part,
+    origin: f32,
+    revision: u64,
+}
+
+pub(super) struct Wave(Vec<Vec<u8>>);
+impl Wave {
+    pub(super) fn new(bytes: Vec<u8>) -> Self {
+        let mut levels = vec![bytes];
+        while levels.last().unwrap().len() > 32 {
+            let next = levels
+                .last()
+                .unwrap()
+                .chunks(16)
+                .flat_map(|chunk| {
+                    chunk
+                        .chunks_exact(2)
+                        .fold([0u8; 2], |a, b| [a[0].max(b[0]), a[1].max(b[1])])
+                })
+                .collect();
+            levels.push(next);
+        }
+        Self(levels)
+    }
+    fn peaks(&self, a: f64, b: f64) -> (f32, f32) {
+        let mut from = a.min(b) * 400.;
+        let mut to = a.max(b) * 400.;
+        let mut level = 0;
+        while to - from > 32. && level + 1 < self.0.len() {
+            from /= 8.;
+            to /= 8.;
+            level += 1
+        }
+        let data = &self.0[level];
+        let i = (from.floor() as usize).min(data.len() / 2);
+        let j = (to.ceil() as usize).max(i + 1).min(data.len() / 2);
+        let [n, p] = data[i * 2..j * 2]
+            .chunks_exact(2)
+            .fold([0u8; 2], |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
+        ((n as f32 / 255.).sqrt(), (p as f32 / 255.).sqrt())
+    }
+}

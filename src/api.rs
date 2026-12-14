@@ -120,14 +120,11 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
             let query = req["query"].as_str().unwrap_or("").to_lowercase();
             let mut items = vec![];
             for m in p.chronology()? {
-                if !format!("{} {} {} {} {}", m.name, m.camera, m.bin, m.tags, m.session)
-                    .to_lowercase()
-                    .contains(&query)
-                {
+                if !m.matches(&query) {
                     continue;
                 }
                 let dir = cache(s, m);
-                items.push(json!({"id":m.id,"name":m.name,"camera":m.camera,"recorded":m.recorded,"timestamp":m.timestamp,"uncertain":m.recorded.is_empty()||m.after.is_empty(),"seconds":m.duration,"size":[m.width,m.height],"sphere":m.spherical,"audio":m.audio,"rating":m.rating,"tags":m.tags,"bin":m.bin,"original":s.resolve(&m.path).is_file(),"ready":s.locate(m,false).is_ok(),"proxy":s.resolve(&m.proxy).is_file(),"analysis":dir.join("index.json").is_file(),"transcript":dir.join("transcript.json").is_file(),"thumbnail":dir.join("thumb.jpg")}))
+                items.push(json!({"id":m.id,"name":m.name,"camera":m.camera,"recorded":m.recorded,"timestamp":m.timestamp,"uncertain":m.recorded.is_empty()||m.after.is_empty(),"seconds":m.duration,"size":[m.width,m.height],"sphere":m.spherical,"audio":m.audio,"rating":m.rating,"tags":m.tags,"bin":m.bin,"original":s.resolve(&m.path).is_file(),"ready":s.locate(m,false).is_ok(),"proxy":s.resolve(&m.proxy).is_file(),"analysis":dir.join("index.json").is_file(),"transcript":dir.join("transcript.json").is_file(),"observations":m.observations.len(),"thumbnail":dir.join("thumb.jpg")}))
             }
             Ok(json!({"revision":p.revision,"items":items}))
         }
@@ -156,6 +153,8 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
                 Ok(v)
             }
         }
+        "review_plan" => crate::review::plan(s, &p, req),
+        "review" => crate::review::prepare(s, &p, req, cancel, progress),
         "candidates" => crate::broll::candidates(s, &p, req),
         "dialogue" => crate::speech::query(s, &p, req),
         "proxy" => {

@@ -28,6 +28,10 @@ This is a Windows development milestone. It does not establish all release crite
 | Original-quality export | Synthetic original MP4, WAV, proxy-only fallback with explicit permission | Validate production codecs, quality, hardware encoders, HDR, colour and long renders |
 | Offline | No cloud client, external local FFmpeg and optional local whisper.cpp | Verify an offline clean installation with local tools |
 
+## Timeline and review workflow
+
+Backend cases cover one-track extraction across linked and grouped media, a locked neighbour, undo, split, gap closure, forward and reverse edge bounds, and rebuilding a detailed waveform cache. A synthetic audio fixture verified the sound onset in a proposed MP4 and confirmed that the project remained unchanged. Separate tests cover observation search, review coverage, spherical view retention, undo and stale revisions. Ruler placement, drag behaviour, dark theme, shortcuts and Codex inspection of real footage still need hands-on review.
+
 ## Other constraints
 
 * Core rendering is SDR. The conversion path recognises explicitly tagged BT.2020 PQ and HLG sources with zscale and tonemap. Grade stages use higher precision where supported. Some FFmpeg filters and compositing reduce precision. There is no calibrated end-to-end HDR workflow. Use a suitable input LUT for camera log.

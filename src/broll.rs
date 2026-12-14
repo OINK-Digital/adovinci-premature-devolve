@@ -204,7 +204,15 @@ pub fn candidates(s: &Store, p: &Project, req: &Value) -> Result<Value> {
                 })
                 .collect::<Vec<_>>()
         };
-        if !terms.is_empty() && info == 0 && cues.is_empty() {
+        let observed = m
+            .observations
+            .iter()
+            .filter_map(|note| {
+                let rank = score(&note.text());
+                (rank > 0).then_some((rank, note))
+            })
+            .collect::<Vec<_>>();
+        if !terms.is_empty() && info == 0 && cues.is_empty() && observed.is_empty() {
             continue;
         }
         let duration = if m.still { need } else { m.duration };
@@ -219,23 +227,46 @@ pub fn candidates(s: &Store, p: &Project, req: &Value) -> Result<Value> {
                 })
                 .max_by_key(|(rank, _)| rank);
             let words = best.map_or(0, |(rank, _)| *rank);
-            if !terms.is_empty() && info + words == 0 {
+            let seen = observed
+                .iter()
+                .filter(|(_, n)| {
+                    intersection(
+                        (from, to),
+                        (n.from_ms as f64 / 1000., n.to_ms as f64 / 1000.),
+                    )
+                })
+                .max_by_key(|(rank, _)| rank);
+            let hits = seen.map_or(0, |(rank, _)| *rank);
+            if !terms.is_empty() && info + words + hits == 0 {
                 continue;
             }
             let center = best.map_or((from + to) / 2., |(_, c)| {
                 (c.from_ms + c.to_ms) as f64 / 2000.
             });
+            let center = seen.map_or(center, |(_, note)| {
+                (note.from_ms as f64 + note.to_ms as f64) / 2000.
+            });
             let source = (center - need / 2.).clamp(from, (to - need).max(from));
+            let best = best.filter(|(_, c)| {
+                intersection(
+                    (source, source + need),
+                    (c.from_ms as f64 / 1000., c.to_ms as f64 / 1000.),
+                )
+            });
             let a = (source * 2.).floor() as usize;
             let b = (((source + need) * 2.).ceil() as usize).min(motion_2hz.len());
             let motion = motion_2hz
                 .get(a..b)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.iter().map(|v| *v as usize).sum::<usize>() / s.len());
-            let rank = (info + words, m.rating, indexed);
+            let rank = (
+                info + best.map_or(0, |(r, _)| *r) + hits * 2,
+                m.rating,
+                indexed,
+            );
             let item = json!({"media":m.id,"name":m.name,"source":source,"len":len,"available_seconds":[from,to],
                 "spherical":m.spherical,"audio":m.audio,"favourite":m.rating>0,"indexed":indexed,
-                "metadata_hits":info,"speech":best.map(|(_,c)|&c.text),"motion":motion});
+                "observation":seen.map(|(_,n)|n),"metadata_hits":info,"speech":best.map(|(_,c)|&c.text),"motion":motion});
             results.push((rank, item));
         }
     }

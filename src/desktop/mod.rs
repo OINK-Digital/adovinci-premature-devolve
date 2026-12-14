@@ -18,9 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 const MINT: Color32 = Color32::from_rgb(100, 223, 192);
-const DIM: Color32 = Color32::from_rgb(150, 163, 180);
-const BASE: Color32 = Color32::from_rgb(22, 25, 31);
-const PANEL: Color32 = Color32::from_rgb(30, 34, 42);
+const DIM: Color32 = Color32::from_rgb(187, 198, 213);
+const BASE: Color32 = Color32::from_rgb(13, 15, 19);
+const PANEL: Color32 = Color32::from_rgb(24, 27, 33);
 const CORAL: Color32 = Color32::from_rgb(255, 131, 100);
 fn label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).strong().size(12.).color(DIM));
@@ -74,6 +74,7 @@ struct Job {
     cancel: Cancel,
     background: bool,
     name: String,
+    indexing: Option<String>,
     start: Instant,
     progress: f64,
 }
@@ -85,7 +86,8 @@ impl Drop for Job {
 #[derive(Default)]
 struct Assets {
     textures: HashMap<String, TextureHandle>,
-    waves: HashMap<String, Vec<u8>>,
+    waves: HashMap<String, timeline::Wave>,
+    requested: std::collections::HashSet<String>,
     query: String,
     sort: String,
     list: bool,
@@ -119,6 +121,8 @@ pub struct Editor {
     keys: Vec<Key>,
     track: String,
     zoom: f32,
+    drag: Option<timeline::Drag>,
+    scroll_x: Option<f32>,
     snap: bool,
     linked: bool,
     mode: String,
@@ -127,6 +131,7 @@ pub struct Editor {
     job: Option<Job>,
     paused: bool,
     dialog: String,
+    codex_brief: String,
     output: Output,
     mix_report: Option<Value>,
     format: String,
@@ -141,7 +146,9 @@ pub struct Editor {
 }
 impl Editor {
     pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Self {
+        cc.egui_ctx.set_theme(ThemePreference::Dark);
         let mut v = Visuals::dark();
+        v.override_text_color = Some(Color32::from_rgb(232, 236, 242));
         v.panel_fill = PANEL;
         v.window_fill = PANEL;
         v.extreme_bg_color = BASE;
@@ -174,6 +181,8 @@ impl Editor {
             keys: vec![],
             track: "V1".into(),
             zoom: 3.,
+            drag: None,
+            scroll_x: Some(0.),
             snap: true,
             linked: true,
             mode: "place".into(),
@@ -182,6 +191,7 @@ impl Editor {
             job: None,
             paused: false,
             dialog: String::new(),
+            codex_brief: String::new(),
             output: Default::default(),
             mix_report: None,
             format: "mp4".into(),
@@ -219,6 +229,15 @@ impl Editor {
                 self.job = None;
                 self.jobs.clear();
                 self.dialogue = Default::default();
+                self.codex_brief.clear();
+                self.drag = None;
+                self.scroll_x = Some(0.);
+                self.track = p
+                    .tracks
+                    .iter()
+                    .find(|t| t.kind == "video")
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default();
                 self.mix_report = None;
                 self.output = Default::default();
                 self.paused = false;
@@ -315,6 +334,9 @@ impl Editor {
             match j.rx.try_recv() {
                 Ok(Msg::Progress(v)) => j.progress = v,
                 Ok(msg) => {
+                    if let Some(id) = &j.indexing {
+                        self.assets.waves.remove(id);
+                    }
                     self.job = None;
                     match msg {
                         Msg::Scanned(list) => self.jobs.extend(list.into_iter().map(Task::Import)),
@@ -405,6 +427,10 @@ impl Editor {
             cancel: cancel.clone(),
             background: matches!(&task, Task::Process(_, _) | Task::Measure(..)),
             name,
+            indexing: match &task {
+                Task::Process(id, k) if k == "Index" || k == "Waveform" => Some(id.clone()),
+                _ => None,
+            },
             start: Instant::now(),
             progress: 0.,
         });
@@ -444,6 +470,7 @@ impl Editor {
                     Task::Process(id, k) => {
                         let m = p.asset(&id)?;
                         match k.as_str() {
+                            "Waveform" => waveform(&s, m, &cancel)?,
                             "Index" => {
                                 analyze(&s, m, &cancel)?;
                             }
@@ -532,11 +559,20 @@ impl Editor {
                 self.change("redo", vec![])
             }
             ui.separator();
-            ui.label(RichText::new(&self.p.title).strong());
-            ui.small(format!(
-                "{} × {}   {} fps",
-                self.p.settings.width, self.p.settings.height, self.p.settings.fps
-            ));
+            let space = (ui.available_width() - 502.).max(0.);
+            if space > 65. {
+                ui.add_sized(
+                    [space.min(190.), 22.],
+                    Label::new(RichText::new(&self.p.title).strong()).truncate(),
+                )
+                .on_hover_text(&self.p.title);
+            }
+            if space > 380. {
+                ui.small(format!(
+                    "{} × {}   {} fps",
+                    self.p.settings.width, self.p.settings.height, self.p.settings.fps
+                ));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(Button::new(RichText::new("Export  ↗").color(BASE).strong()).fill(MINT))
@@ -544,7 +580,7 @@ impl Editor {
                 {
                     self.dialog = "Export".into()
                 }
-                for d in ["Project", "Voiceover", "Dialogue", "History"] {
+                for d in ["Project", "Codex", "Voiceover", "Dialogue", "History"] {
                     if ui.button(d).clicked() {
                         self.dialog = d.into()
                     }

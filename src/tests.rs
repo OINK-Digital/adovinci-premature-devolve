@@ -126,6 +126,12 @@ fn audio_range_and_source_protection() -> Result<()> {
     let cancel = Default::default();
     let v = analyze(&s, &m, &cancel)?;
     assert_eq!(v["waveform_20hz"].as_array().unwrap().len(), 20);
+    let detail = fs::read(cache(&s, &m).join("wave400.bin"))?;
+    assert_eq!(detail.len(), 800);
+    assert!(detail.chunks_exact(2).any(|v| v[0] > 50 && v[1] > 50));
+    fs::remove_file(cache(&s, &m).join("wave400.bin"))?;
+    analyze(&s, &m, &cancel)?;
+    assert_eq!(fs::read(cache(&s, &m).join("wave400.bin"))?, detail);
     let result = api::call(
         &s,
         &json!({"action":"apply","revision":0,"ops":[{"op":"add_media","value":m},{"op":"place","value":{"id":"a","media":m.id,"track":"A1","start":15,"len":30,"keys":{"pan":[{"frame":0,"value":-1},{"frame":30,"value":1}]}}}]}),
@@ -1023,5 +1029,177 @@ fn mix_measurement_finds_overloads_before_encoding() -> Result<()> {
     assert_eq!(quiet["audio"]["left"]["peak_dbfs"], serde_json::Value::Null);
     assert_eq!(s.read()?.revision, 1);
     assert!(query(json!({"action":"measure","audio":false,"frames":[90]})).is_err());
+    Ok(())
+}
+
+#[test]
+fn track_extract_does_not_touch_links_groups_or_neighbours() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Edits.ado"))?;
+    s.create()?;
+    let mut ops = vec![
+        json!({"op":"add_media","value":{"id":"movie","width":640,"height":360,"duration":30,"audio":true}}),
+    ];
+    for track in ["V1", "V2", "A1", "A2"] {
+        for (i, at) in [0, 90, 210].into_iter().enumerate() {
+            ops.push(json!({"op":"place","value":{"id":format!("{track}_{i}"),"media":"movie","track":track,"start":at,"len":90,"source":i*3,"group":"all","link":format!("av{i}"),"keys":{"gain":[{"frame":0,"value":0},{"frame":60,"value":6}]}}}));
+        }
+    }
+    ops.push(json!({"op":"track","id":"V1","value":{"locked":true}}));
+    let p = s.change(0, "apply", &ops)?;
+    let other = |q: &Project| {
+        json!(
+            q.clips
+                .iter()
+                .filter(|c| c.track != "A1")
+                .collect::<Vec<_>>()
+        )
+    };
+    let (q, at) = p.ripple_to("A1", 120, true)?;
+    assert_eq!(at, 90);
+    let left = s.change(1, "apply", &[q])?;
+    let clip = &left.clips[left.index("A1_1")?];
+    assert_eq!((clip.start, clip.len, clip.source), (90, 60, 4.));
+    assert_eq!(clip.at("gain", 0., 0.), 3.);
+    assert_eq!(left.clips[left.index("A1_2")?].start, 180);
+    assert_eq!(other(&left), other(&p));
+    assert_eq!(json!(s.change(2, "undo", &[])?.clips), json!(p.clips));
+    let (w, at) = p.ripple_to("A1", 120, false)?;
+    assert_eq!(at, 120);
+    let right = p.apply(&[w])?;
+    let clip = &right.clips[right.index("A1_1")?];
+    assert_eq!((clip.start, clip.len, clip.source), (90, 30, 3.));
+    assert_eq!(right.clips[right.index("A1_2")?].start, 150);
+    assert_eq!(other(&right), other(&p));
+    let split = p.apply(&[json!({"op":"split","id":"A1_1","frame":111,"new_id":"after"})])?;
+    assert_eq!(other(&split), other(&p));
+    let cut = split.apply(&[json!({"op":"ripple","id":"after"})])?;
+    assert_eq!(other(&cut), other(&p));
+    assert_eq!(cut.clips[cut.index("A1_2")?].start, 141);
+    let gap = p.apply(&[p.ripple_to("A1", 195, true)?.0])?;
+    assert_eq!(gap.clips[gap.index("A1_2")?].start, 195);
+    assert!(p.ripple_to("V1", 30, true).is_err());
+    assert!(
+        p.apply(&[json!({"op":"extract","track":"V1","start":120,"end":180})])
+            .is_err()
+    );
+    assert!(p.ripple_to("A1", 0, true).is_err());
+    Ok(())
+}
+#[test]
+fn resize_respects_source_direction_and_adjacent_clips() -> Result<()> {
+    for speed in [2., -2.] {
+        let p=Project::default().apply(&[
+            json!({"op":"add_media","value":{"id":"source","width":1280,"duration":10}}),
+            json!({"op":"place","value":{"id":"item","media":"source","track":"V1","start":120,"len":60,"speed":speed,"source":2.}})])?;
+        let c = &p.clips[0];
+        assert_eq!(
+            p.edge_bounds(c, true),
+            (if speed > 0. { 90 } else { 60 }, 179)
+        );
+        assert_eq!(
+            p.edge_bounds(c, false),
+            (121, if speed > 0. { 240 } else { 210 })
+        );
+        let q = p.apply(&[json!({"op":"resize","id":"item","start":135,"end":180})])?;
+        assert_eq!(q.clips[0].source, if speed > 0. { 3. } else { 2. });
+        let r = q.apply(&[json!({"op":"resize","id":"item","start":120,"end":180})])?;
+        assert_eq!(r.clips[0].source, 2.);
+        let q = p.apply(&[json!({"op":"resize","id":"item","start":120,"end":165})])?;
+        assert_eq!(q.clips[0].source, if speed < 0. { 3. } else { 2. });
+        let neighbours = p.apply(&[
+            json!({"op":"place","value":{"track":"V1","media":"source","start":5,"len":110}}),
+            json!({"op":"place","value":{"track":"V1","media":"source","start":185,"len":30}}),
+        ])?;
+        assert_eq!(neighbours.edge_bounds(c, true), (115, 179));
+        assert_eq!(neighbours.edge_bounds(c, false), (121, 185));
+    }
+    Ok(())
+}
+
+#[test]
+fn observed_ranges_are_searchable_reusable_and_reversible() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Scenes.ado"))?;
+    s.create()?;
+    let file = tmp.path().join("recording");
+    fs::write(&file, b"metadata fixture")?;
+    let m = Media {
+        id: "walk".into(),
+        name: "walk.mp4".into(),
+        path: "recording".into(),
+        duration: 61.,
+        audio: true,
+        width: 1920,
+        height: 960,
+        spherical: true,
+        fingerprint: fingerprint(&file)?,
+        ..Default::default()
+    };
+    s.change(0, "apply", &[json!({"op":"add_media","value":m})])?;
+    let call = |q| api::call(&s, &q, &Cancel::default(), |_| {});
+    let plan = json!({"action":"review_plan"});
+    let windows = call(plan.clone())?;
+    assert_eq!(windows["total"], 3);
+    assert_eq!(windows["windows"][1]["request"]["start"], 900);
+    let mut op = json!({"op":"observe","id":"walk","value":{"from_ms":2000,"to_ms":6000,"picture":"A cyclist crosses a bridge","tags":["crossing"],"view":{"yaw":35}}});
+    s.change(1, "apply", &[op.clone()])?;
+    assert_eq!(call(plan.clone())?["windows"][0]["to_ms"], 30000);
+    op["value"]["sound"] = json!("water and birdsong");
+    s.change(2, "apply", &[op.clone()])?;
+    let todo = call(plan.clone())?;
+    assert_eq!(todo["windows"][0]["to_ms"], 2000);
+    assert_eq!(todo["windows"][1]["from_ms"], 6000);
+    let found = call(json!({"action":"media","query":"BIRDSONG"}))?;
+    assert_eq!(found["items"][0]["observations"], 1);
+    let query = json!({"action":"candidates","len":60,"query":"cyclist"});
+    let hits = call(query.clone())?;
+    assert_eq!(hits["items"][0]["source"], 3.);
+    assert_eq!(hits["items"][0]["observation"]["view"]["yaw"], 35.);
+    op["value"]["to_ms"] = json!(63000);
+    assert!(s.change(3, "apply", &[op]).is_err());
+    s.change(3, "undo", &[])?;
+    s.change(4, "undo", &[])?;
+    assert_eq!(call(query)?["total"], 0);
+    Ok(())
+}
+
+#[test]
+fn review_uses_source_audio_and_leaves_proposal_uncommitted() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("Listen.ado"))?;
+    s.create()?;
+    let m = marker_source(&s, 48000)?;
+    s.change(0, "apply", &[json!({"op":"add_media","value":m})])?;
+    let call = |q| api::call(&s, &q, &Cancel::default(), |_| {});
+    let q = json!({"action":"review","id":m.id,"start":15,"end":60,"width":160});
+    let src = call(q.clone())?;
+    assert_eq!(src["cached"], false);
+    assert_eq!(src["time_origin_seconds"], 0.5);
+    let again = call(q)?;
+    assert_eq!(src["path"], again["path"]);
+    assert_eq!(again["cached"], true);
+    let ops =
+        json!([{"op":"place","value":{"id":"take","media":m.id,"start":15,"track":"A1","len":60}}]);
+    let proposed = call(json!({"action":"review","revision":1,"ops":ops,"width":160}))?;
+    assert_eq!(proposed["contributors"][0]["clip"], "take");
+    let out = std::path::Path::new(proposed["path"].as_str().unwrap());
+    let meta = probe(&s, out)?;
+    assert!(meta.audio && (meta.duration - 2.5).abs() < 0.025);
+    let decoded = ff()
+        .arg("-i")
+        .arg(out)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"])
+        .output()?;
+    assert!(decoded.status.success());
+    let onset = decoded
+        .stdout
+        .chunks_exact(2)
+        .position(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 4000)
+        .unwrap();
+    assert!(onset.abs_diff(72000) < 48);
+    assert!(call(json!({"action":"review","revision":0,"ops":ops})).is_err());
+    assert_eq!(s.read()?.revision, 1);
+    assert!(s.read()?.clips.is_empty());
     Ok(())
 }

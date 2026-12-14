@@ -306,17 +306,20 @@ impl Editor {
                     ui.horizontal(|ui|{
                         let id=shot["media"].as_str().unwrap();
                         let seconds=shot["source"].as_f64().unwrap();
+                        let view:Map<f64>=serde_json::from_value(shot["observation"]["view"].clone()).unwrap_or_default();
                         if ui.link(format!("{seconds:.2} s")).clicked()
-                            && let Ok(src)=self.p.asset(id).and_then(|m|api::source(&self.p,m)){
+                            && let Ok(mut src)=self.p.asset(id).and_then(|m|api::source(&self.p,m)){
+                                for c in src.clips.iter_mut().filter(|c|c.track=="V1"){c.params=view.clone()}
+                                self.player.invalidate();
                                 self.assets.selected=id.into();
                                 self.player.source=Some(src);
                                 self.player.seek((seconds*self.p.settings.fps).round() as i64);
                         }
                         if ui.add_enabled(!d.video.is_empty(),Button::new("Add silent")).clicked(){
                             self.sequence();self.player.seek(start);
-                            self.change("apply",vec![json!({"op":"broll","value":{"track":d.video,"media":id,"start":start,"len":len,"source":seconds}})]);
+                            self.change("apply",vec![json!({"op":"broll","value":{"track":d.video,"media":id,"start":start,"len":len,"source":seconds,"params":view}})]);
                         }
-                        ui.add(Label::new(shot["name"].as_str().unwrap_or("?")).truncate());
+                        ui.add(Label::new(shot["name"].as_str().unwrap_or("?")).truncate()).on_hover_text(format!("{} {}",shot["observation"]["picture"].as_str().unwrap_or(""),shot["observation"]["sound"].as_str().unwrap_or("")));
                     });
                 }
             });

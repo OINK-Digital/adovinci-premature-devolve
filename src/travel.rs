@@ -105,7 +105,7 @@ fn luts(
 }
 
 fn index_files(from: &Store, to: &Store, m: &Media, cancel: &Cancel) -> Result<()> {
-    for name in ["thumb.jpg", "index.json", "transcript.json"] {
+    for name in ["thumb.jpg", "index.json", "transcript.json", "wave400.bin"] {
         let src = media::cache(from, m).join(name);
         if src.is_file() {
             copy_file(&src, &media::cache(to, m).join(name), cancel)?
@@ -205,7 +205,7 @@ fn return_index(from: &Store, s: &Store, m: &Media) -> Result<()> {
         return Ok(());
     }
     let dst = media::cache(s, m);
-    for name in ["index.json", "transcript.json", "thumb.jpg"] {
+    for name in ["index.json", "transcript.json", "thumb.jpg", "wave400.bin"] {
         let target = dst.join(name);
         if target.exists() || !src.join(name).is_file() {
             continue;

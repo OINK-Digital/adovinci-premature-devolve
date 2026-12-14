@@ -23,20 +23,39 @@ Audio follows clip speed and direction. By default changing speed changes pitch 
 
 Exports mix audio into temporary 24-bit stereo WAV files independently of video processing. Allow roughly 1.04 GB per hour of 48 kHz audio in addition to the video intermediates and final output. Projects with existing proxies, analysis or transcripts made before the audio timing update may need those regenerated if their camera streams start at different times.
 
+## Timeline editing
+
+Click a clip or its track name to choose the highlighted **TARGET**. Cut, split, edge trims, Q/W and ripple deletion affect only that track, including when other tracks contain linked clips. Independent trims and ripple edits can put linked sound and picture out of sync. Undo restores the previous edit.
+
+Drag the fixed ruler to scrub. Drag the overview bar above it to pan horizontally. Use **Fit** to see the sequence. Drag either end of a clip to shorten it or reveal available source material. The adjacent clip limits extension. Drag the middle to move a clip. Watch the outlined destination before releasing. Mint indicates a compatible lane and orange indicates an unavailable lane. Hold Alt while starting the drag to isolate one clip or Shift to bypass snapping. Escape cancels a clip drag. Imported clips use the placement mode in the media panel. Existing clips can overlap for transitions.
+
+The audio display uses positive and negative peaks every 2.5 ms, with quiet details enlarged for visibility. The editor generates missing waveform data in the background. For more room, select the track name and raise **Height** in the inspector.
+
 | Keys | Action |
 | --- | --- |
 | Space, J / K / L | Play or pause, shuttle back / stop / forward |
 | Left / Right, Shift + arrow | Step 1 or 10 frames |
 | Home / End | Start or last frame |
 | I / O, M | Mark a range, add marker |
-| B or Ctrl K, Q / W | Split, trim start / end to playhead |
-| Delete, Shift Delete | Delete, ripple delete |
+| Ctrl K or B | Split at the playhead on the targeted track |
+| Q / W | Remove from the previous edit to the playhead / playhead to the next edit, closing the gap |
+| Up / Down | Jump to the previous / next edit on this track |
+| + / − | Zoom in / out near the playhead |
+| Delete / Shift Delete | Leave a gap / close the gap on this track. Shift Delete inside a gap with no selection closes that gap. |
 | Shift click, Ctrl G / Shift Ctrl G | Multi-select, group / ungroup |
-| Ctrl C / V / D | Copy / paste / duplicate |
+| Ctrl X / C / V / D | Cut on target / copy / paste / duplicate |
 | S, F | Snap, detached full screen |
 | Ctrl S / Z / Shift Z | Checkpoint / undo / redo |
 
 Use Command for Ctrl on Mac. Editing text or opening a dialog suspends shortcuts.
+
+## Ask Codex for a draft
+
+1. Open **Codex** in the header. Write the brief and click **Copy Codex brief**. Paste it into a Codex chat with access to this computer. The copied text includes the executable, project, API guide, playhead and active track. Copying alone sends nothing.
+2. Codex can prepare short MP4 windows, examine their picture and audio using available media tools, and save timecoded scene notes. A Codex session may process media remotely. Local editing and preview generation work offline. AdoVinci itself has no hosted model or automatic chat connection.
+3. Browse **Scene notes** in the source inspector. Search descriptions or tags in Media or the Dialogue cutaway picker. Codex can also review a proposed sequence before committing it. Review the final revision in AdoVinci and use Undo to reverse a batch.
+
+The project stores notes. Local review clips accumulate in `Project.ado.data/reviews` and can contain private media. Keep the rest of the data folder intact, especially voice recordings.
 
 ## Travel and recovery
 

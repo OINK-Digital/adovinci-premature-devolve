@@ -6,7 +6,8 @@ for tool in cargo ffmpeg ffprobe codesign; do command -v "$tool" >/dev/null; don
 target=aarch64-apple-darwin
 cargo build --release --locked --target "$target"
 app=dist/AdoVinci.app
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/docs"
+cp docs/API.md "$app/Contents/Resources/docs/"
 cp "target/$target/release/adovinci" "$app/Contents/MacOS/adovinci"
 cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

@@ -34,13 +34,17 @@ impl Editor {
                 }
             }
             if m.audio && used.contains(&m.id) && !self.assets.waves.contains_key(&m.id) {
-                if let Ok(bytes) = fs::read(dir.join("index.json")) {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                        if let Ok(w) = serde_json::from_value(v["waveform_20hz"].clone()) {
-                            self.assets.waves.insert(m.id.clone(), w);
-                            loaded += 1
-                        }
-                    }
+                if let Ok(bytes) = fs::read(dir.join("wave400.bin")) {
+                    self.assets
+                        .waves
+                        .insert(m.id.clone(), timeline::Wave::new(bytes));
+                    loaded += 1;
+                } else if !self.job.as_ref().is_some_and(|j|j.indexing.as_ref()==Some(&m.id)) && !self.jobs.iter().any(
+                    |j| matches!(j,Task::Process(id,k) if id==&m.id && (k=="Index"||k=="Waveform")),
+                ) && self.assets.requested.insert(m.id.clone())
+                {
+                    self.jobs
+                        .push_back(Task::Process(m.id.clone(), "Waveform".into()));
                 }
             }
         }
@@ -110,11 +114,7 @@ impl Editor {
                 "Audio" => m.width == 0,
                 _ => true,
             };
-            filter
-                && (query.is_empty()
-                    || format!("{} {} {} {}", m.name, m.bin, m.camera, m.tags)
-                        .to_lowercase()
-                        .contains(&query))
+            filter && m.matches(&query)
         });
         let mut preview = None;
         let h = if self.assets.list { 36. } else { 58. };
@@ -268,6 +268,7 @@ impl Editor {
         if let Some(id) = preview {
             if let Ok(q) = self.p.asset(&id).and_then(|m| api::source(&self.p, m)) {
                 self.player.source = Some(q);
+                self.player.invalidate();
                 self.player.seek(0)
             }
         }
@@ -377,6 +378,41 @@ impl Editor {
                 }
             }
         });
+        if !m.observations.is_empty() {
+            ui.collapsing(format!("Scene notes ({})", m.observations.len()), |ui| {
+                for note in &m.observations {
+                    if ui
+                        .link(format!(
+                            "{:.2} – {:.2} s",
+                            note.from_ms as f64 / 1000.,
+                            note.to_ms as f64 / 1000.
+                        ))
+                        .clicked()
+                        && let Ok(mut src) = api::source(&self.p, &m)
+                    {
+                        for c in src.clips.iter_mut().filter(|c| c.track == "V1") {
+                            c.params = note.view.clone()
+                        }
+                        self.player.source = Some(src);
+                        self.player.invalidate();
+                        self.player.seek(
+                            (note.from_ms as f64 * self.p.settings.fps / 1000.).round() as i64,
+                        );
+                    }
+                    if !note.picture.is_empty() {
+                        ui.label(&note.picture);
+                    }
+                    if !note.sound.is_empty() {
+                        ui.label(&note.sound);
+                    }
+                    ui.small(note.tags.join(" · "));
+                    if ui.small_button("Remove note").clicked() {
+                        op = Some(json!({"op":"forget_observation","id":m.id,"value":note}))
+                    }
+                    ui.separator();
+                }
+            });
+        }
         ui.collapsing("Metadata & analysis", |ui| {
             ui.small(&m.path);
             for key in ["index.json", "transcript.json"] {
