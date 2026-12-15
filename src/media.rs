@@ -207,7 +207,7 @@ use std::{
 pub struct Control {
     cancelled: AtomicBool,
     paused: AtomicBool,
-    permille: AtomicU32,
+    basis_points: AtomicU32,
     restored: AtomicU32,
 }
 pub type Cancel = Arc<Control>;
@@ -225,8 +225,8 @@ impl Control {
         self.paused.load(Ordering::Acquire)
     }
     pub fn set_progress(&self, fraction: f64) {
-        self.permille
-            .store((fraction * 1000.).clamp(0., 999.) as u32, Ordering::Relaxed);
+        self.basis_points
+            .store((fraction * 10000.).clamp(0., 9999.) as u32, Ordering::Relaxed);
     }
     pub fn restored(&self) -> u32 {
         self.restored.load(Ordering::Relaxed)
@@ -235,7 +235,7 @@ impl Control {
         self.restored.fetch_add(1, Ordering::Relaxed);
     }
     pub fn progress(&self) -> f64 {
-        self.permille.load(Ordering::Relaxed) as f64 / 1000.
+        self.basis_points.load(Ordering::Relaxed) as f64 / 10000.
     }
     pub fn checkpoint(&self) -> Result<()> {
         while self.paused() && !self.cancelled() {
@@ -272,9 +272,45 @@ pub fn ff() -> Command {
     c
 }
 pub fn run(c: &mut Command, cancel: &Cancel) -> Result<()> {
+    run_with_tick(c, cancel, || {})
+}
+pub(crate) fn run_with_tick(c: &mut Command, cancel: &Cancel, tick: impl FnMut()) -> Result<()> {
     cancel.checkpoint()?;
-    let mut f = tempfile::tempfile()?;
-    let mut child = c.stdout(Stdio::null()).stderr(f.try_clone()?).spawn()?;
+    let f = tempfile::tempfile()?;
+    let child = c.stdout(Stdio::null()).stderr(f.try_clone()?).spawn()?;
+    wait_for_command(child, f, cancel, tick)
+}
+
+// Drain stdout concurrently so an interrupted seek can kill a decoder even
+// when the pipe is blocked. The graph bounds this stream to the requested span.
+pub(crate) fn preview_rgb(c: &mut Command, cancel: &Cancel, bytes: usize) -> Result<Vec<u8>> {
+    cancel.checkpoint()?;
+    let f = tempfile::tempfile()?;
+    let mut child = c.stdout(Stdio::piped()).stderr(f.try_clone()?).spawn()?;
+    let pipe = child.stdout.take().context("missing preview pipe")?;
+    thread::scope(|scope| {
+        let reader = scope.spawn(move || -> Result<Vec<u8>> {
+            let mut rgb = Vec::new();
+            rgb.try_reserve_exact(bytes.saturating_add(1))?;
+            pipe.take(bytes as u64 + 1).read_to_end(&mut rgb)?;
+            Ok(rgb)
+        });
+        let status = wait_for_command(child, f, cancel, || {});
+        let rgb = reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("preview reader stopped"))??;
+        status?;
+        Ok(rgb)
+    })
+}
+
+fn wait_for_command(
+    mut child: std::process::Child,
+    mut f: File,
+    cancel: &Cancel,
+    mut tick: impl FnMut(),
+) -> Result<()> {
+    let mut last = std::time::Instant::now();
     loop {
         if cancel.cancelled() {
             let _ = child.kill();
@@ -289,6 +325,10 @@ pub fn run(c: &mut Command, cancel: &Cancel) -> Result<()> {
                 anyhow::bail!("{status} {msg}")
             }
             return cancel.checkpoint();
+        }
+        if last.elapsed() >= Duration::from_millis(100) {
+            tick();
+            last = std::time::Instant::now();
         }
         thread::sleep(Duration::from_millis(20))
     }
@@ -607,11 +647,7 @@ pub(crate) fn encode_range(
                         .rev()
                         .find_map(|line| line.strip_prefix("out_time_us=")?.parse::<f64>().ok())
                     {
-                        cancel.permille.store(
-                            (base * 1000. + span * (us / 1000. / duration).clamp(0., 999.))
-                                .min(999.) as u32,
-                            Ordering::Relaxed,
-                        );
+                        cancel.set_progress(base + span * (us / 1e6 / duration).clamp(0., 1.));
                     }
                 }
             }
@@ -832,10 +868,34 @@ fn register_proxy(path: &Path) -> Result<()> {
     write(&receipt, fingerprint(path)?.as_bytes(), false)
 }
 pub fn clear_unused(s: &Store, p: &Project) -> Result<u64> {
+    clear_generated_proxies(s, p, p.media.iter().map(|m| m.id.as_str()), &[])
+}
+
+pub(crate) fn clear_generated_proxies<'a>(
+    s: &Store,
+    p: &Project,
+    ids: impl IntoIterator<Item = &'a str>,
+    protected: &[String],
+) -> Result<u64> {
     let mut bytes = 0;
-    for m in &p.media {
-        let dir = cache(s, m);
-        if !dir.is_dir() || dir.is_symlink() || s.data().is_symlink() {
+    let data = s.data();
+    if !data.is_dir() {
+        return Ok(0);
+    }
+    let data_root = fs::canonicalize(s.root())?.join(data.file_name().unwrap());
+    if fs::canonicalize(&data)? != data_root {
+        return Ok(0);
+    }
+    let referenced: std::collections::HashSet<_> = p.media.iter()
+        .flat_map(|asset| [&asset.path, &asset.proxy, &asset.sphere, &asset.lens, &asset.lrv])
+        .chain(protected)
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| fs::canonicalize(s.resolve(path)).ok())
+        .collect();
+    for id in ids {
+        ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)), "invalid media ID");
+        let dir = data.join(id);
+        if !dir.is_dir() || fs::canonicalize(&dir)? != data_root.join(id) {
             continue;
         }
         for entry in fs::read_dir(&dir)? {
@@ -852,20 +912,7 @@ pub fn clear_unused(s: &Store, p: &Project) -> Result<u64> {
                 continue;
             }
             let canonical = fs::canonicalize(&file)?;
-            if p.media.iter().any(|asset| {
-                [
-                    &asset.path,
-                    &asset.proxy,
-                    &asset.sphere,
-                    &asset.lens,
-                    &asset.lrv,
-                ]
-                .iter()
-                .any(|path| {
-                    !path.is_empty()
-                        && fs::canonicalize(s.resolve(path)).is_ok_and(|v| v == canonical)
-                })
-            }) {
+            if canonical != data_root.join(id).join(file.file_name().unwrap()) || referenced.contains(&canonical) {
                 continue;
             }
             if fs::read_to_string(&path)? != fingerprint(&file)? {

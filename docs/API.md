@@ -109,7 +109,7 @@ Read media and transcript first. Choose source ranges from actual evidence. Repl
 
 ## Output
 
-Use new filenames. MP4/MOV, WAV and PNG select movie, audio and frame modes. Options include start, end (zero uses sequence end), width, height, fps, preview, codec, crf, mbps, kbps, rate and hw_decode. Choose even dimensions. Audio rate accepts 44100, 48000 or 96000. Software codecs are libx264, libx265 and prores_ks. Hardware codecs use h264 or hevc with _nvenc, _qsv, _amf or _videotoolbox suffixes. Availability depends on FFmpeg and drivers.
+Use new filenames. MP4/MOV, WAV and PNG select movie, audio and frame modes. Options include start, end (zero uses sequence end), width, height, fps, preview, codec, crf, mbps, max_mbps, cbr, kbps, rate and hw_decode. Video targets accept fractional Mbps from 0.1 to 1000. Set mbps to zero for quality control on libx264, libx265 or NVENC. With a positive target, max_mbps optionally limits peaks on these encoders and must be at least the target. Set cbr to true only with NVENC, a positive target and max_mbps set to zero. Audio kbps is the AAC bitrate. Choose even dimensions. Audio rate accepts 44100, 48000 or 96000. Software codecs are libx264, libx265 and prores_ks. Hardware codecs use h264 or hevc with _nvenc, _qsv, _amf or _videotoolbox suffixes. Availability depends on FFmpeg and drivers.
 
 ```json
 {"action":"render","id":"sphere","view":{"yaw":100,"pitch":-8,"fov":85},"options":{"start":360,"end":361,"width":640,"height":360,"preview":true},"path":"direction.png"}

@@ -2,7 +2,7 @@ use crate::{media::*, model::*, store::*};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, process::Command};
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Output {
     pub start: i64,
@@ -13,7 +13,9 @@ pub struct Output {
     pub preview: bool,
     pub codec: String,
     pub crf: u32,
-    pub mbps: u32,
+    pub mbps: f64,
+    pub max_mbps: f64,
+    pub cbr: bool,
     pub kbps: u32,
     pub rate: u32,
     pub hw_decode: bool,
@@ -29,7 +31,9 @@ impl Default for Output {
             preview: false,
             codec: "libx264".into(),
             crf: 18,
-            mbps: 0,
+            mbps: 0.,
+            max_mbps: 0.,
+            cbr: false,
             kbps: 256,
             rate: 48000,
             hw_decode: false,
@@ -234,28 +238,52 @@ fn effects(
                         .collect::<Vec<_>>()
                         .join(":")
                 };
-                filters += ",format=gbrap16le";
-                if !e.keys.is_empty() {
-                    filters += &commands(dir, &format!("exposure@{id}"), len, fps, |f| {
-                        vec![("exposure", at("exposure", 0., f))]
-                    })?;
-                    filters += &commands(dir, &format!("colorbalance@{id}"), len, fps, balance)?;
-                    filters += &commands(dir, &format!("eq@{id}"), len, fps, eq)?;
-                    filters += &commands(dir, &format!("vibrance@{id}"), len, fps, |f| {
-                        vec![("intensity", at("vibrance", 0., f))]
-                    })?;
-                    filters += &commands(dir, &format!("hue@{id}"), len, fps, |f| {
-                        vec![("h", at("hue", 0., f))]
-                    })?;
-                }
-                filters += &format!(
-                    ",exposure@{id}=exposure={},colorbalance@{id}={},vibrance@{id}=intensity={},eq@{id}={},hue@{id}=h={}",
-                    p("exposure", 0.),
-                    opts(balance(0)),
-                    p("vibrance", 0.),
-                    opts(eq(0)),
-                    p("hue", 0.)
+                // Avoid converting every grade through all five color spaces.
+                // An animated filter can start neutral and change later.
+                let mut append =
+                    |name: &str, initial: Vec<(&str, f64)>, active: bool, schedule: String| {
+                        if active || !schedule.is_empty() {
+                            filters += &schedule;
+                            filters += &format!(",{name}@{id}={}", opts(initial));
+                        }
+                    };
+                let animated = |name: &str, values: &dyn Fn(i64) -> Vec<(&'static str, f64)>| {
+                    if e.keys.is_empty() {
+                        Ok(String::new())
+                    } else {
+                        commands(dir, &format!("{name}@{id}"), len, fps, values)
+                    }
+                };
+                let exposure = |f| vec![("exposure", at("exposure", 0., f))];
+                let vibrance = |f| vec![("intensity", at("vibrance", 0., f))];
+                let hue = |f| vec![("h", at("hue", 0., f))];
+                append(
+                    "exposure",
+                    exposure(0),
+                    p("exposure", 0.) != 0.,
+                    animated("exposure", &exposure)?,
                 );
+                append(
+                    "colorbalance",
+                    balance(0),
+                    balance(0).iter().any(|(_, v)| *v != 0.),
+                    animated("colorbalance", &balance)?,
+                );
+                append(
+                    "vibrance",
+                    vibrance(0),
+                    p("vibrance", 0.) != 0.,
+                    animated("vibrance", &vibrance)?,
+                );
+                append(
+                    "eq",
+                    eq(0),
+                    eq(0)
+                        .iter()
+                        .any(|(key, v)| *v != if *key == "brightness" { 0. } else { 1. }),
+                    animated("eq", &eq)?,
+                );
+                append("hue", hue(0), p("hue", 0.) != 0., animated("hue", &hue)?);
             }
             _ => {}
         }
@@ -277,7 +305,8 @@ fn graph(
     c: &mut Command,
     mode: &str,
     origin: i64,
-) -> Result<()> {
+) -> Result<Vec<PictureInput>> {
+    let mut inputs = Vec::new();
     let fps = p.settings.fps;
     let (w, h) = (o.width, o.height);
 
@@ -322,11 +351,54 @@ fn graph(
             let exp = |k: &str, default| expr(x, k, default, offset, fps, "t");
             let pos = |k: &str, default| expr(x, k, default, offset - (start - o.start), fps, "t");
             let param = |k: &str, default| x.at(k, offset as f64, default);
+            let chain = if sound {
+                String::new()
+            } else {
+                effects(dir, s, x, n, offset, clip.len, fps)?
+            };
+            if t.kind == "adjustment"
+                && chain.is_empty()
+                && x.params.is_empty()
+                && x.keys.is_empty()
+                && x.fade == 0
+                && x.fade_out == 0
+                && x.blend == "normal"
+            {
+                continue;
+            }
+            // A full-frame adjustment over the opaque program composite
+            // needs no extra copy, alpha extraction or second overlay.
+            if t.kind == "adjustment"
+                && start == o.start
+                && stop == o.end
+                && x.params.is_empty()
+                && x.keys.is_empty()
+                && x.fade == 0
+                && x.fade_out == 0
+                && x.blend == "normal"
+                && x.effects.iter().all(|e| e.off || e.kind == "grade")
+            {
+                let next = top + 1;
+                lines.push(format!(
+                    "[v{top}]format=gbrap16le{chain},format=rgb24,format=rgba[v{next}]"
+                ));
+                top = next;
+                continue;
+            }
             let mut f: String;
             let mut crop_aspect = None;
             if sound || t.kind == "video" {
                 let m = p.asset(&x.media)?;
                 let path = s.locate(m, o.preview)?;
+                if !sound {
+                    inputs.push(PictureInput {
+                        start,
+                        stop,
+                        proxy: o.preview && !m.proxy.is_empty() && path == s.resolve(&m.proxy),
+                        still: m.still,
+                        path: path.clone(),
+                    });
+                }
                 if sound && x.speed == 0. {
                     continue;
                 }
@@ -354,6 +426,9 @@ fn graph(
                 if m.still {
                     c.args(["-loop", "1", "-framerate", &fps.to_string()]);
                 } else {
+                    if mode == "video" && !o.hw_decode {
+                        c.args(["-threads:v", "4"]);
+                    }
                     if o.hw_decode && !sound {
                         c.args(["-hwaccel", "auto"]);
                     }
@@ -365,8 +440,12 @@ fn graph(
                     d
                 } else if x.speed == 0. {
                     0.5
+                } else if x.speed > 0. {
+                    // Input seeking can land between two source frames. Keep
+                    // decoder lookahead, then trim on the timeline frame grid.
+                    d * speed + 2. / m.fps.max(1.)
                 } else {
-                    d * x.speed.abs()
+                    d * speed
                 };
                 c.args(["-t", &take.to_string(), "-i"]).arg(path);
                 let idx = input;
@@ -550,6 +629,12 @@ fn graph(
                         })?
                     }
                 }
+                let pixel_format =
+                    if chain.is_empty() && matches!(mode, "both" | "png") && o.preview {
+                        "rgba"
+                    } else {
+                        "gbrap16le"
+                    };
                 let margins = ["left", "right", "top", "bottom"];
                 if margins
                     .iter()
@@ -560,7 +645,7 @@ fn graph(
                     let [l, r, u, b] = margins
                         .map(|k| format!("clip({},0,0.49)", expr(x, k, 0., offset, 1., "in")));
                     f += &format!(
-                        ",perspective=x0='W*{l}':y0='H*{u}':x1='W*(1-{r})':y1='H*{u}':x2='W*{l}':y2='H*(1-{b})':x3='W*(1-{r})':y3='H*(1-{b})':eval=frame,scale={w}:{h},setsar=1,format=gbrap16le"
+                        ",perspective=x0='W*{l}':y0='H*{u}':x1='W*(1-{r})':y1='H*{u}':x2='W*{l}':y2='H*(1-{b})':x3='W*(1-{r})':y3='H*(1-{b})':eval=frame,scale={w}:{h},setsar=1,format={pixel_format}"
                     );
                     let [l, r, u, b] = margins.map(|k| format!("clip({},0,0.49)", exp(k, 0.)));
                     let rotation = m.metadata["streams"]
@@ -580,7 +665,7 @@ fn graph(
                 } else {
                     let [l, r, u, b] = margins.map(|k| param(k, 0.).clamp(0., 0.49));
                     f += &format!(
-                        ",crop=iw*{}:ih*{}:iw*{l}:ih*{u},scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1,format=gbrap16le",
+                        ",crop=iw*{}:ih*{}:iw*{l}:ih*{u},scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1,format={pixel_format}",
                         1. - l - r,
                         1. - u - b
                     );
@@ -595,12 +680,7 @@ fn graph(
             } else if t.kind == "title" {
                 let name = format!("title{n}.txt");
                 fs::write(dir.join(&name), &x.text)?;
-                ensure!(
-                    x.font
-                        .chars()
-                        .all(|v| v.is_alphanumeric() || " -_".contains(v)),
-                    "invalid font"
-                );
+                let font = crate::fonts::drawtext_font(dir, &x.font, x.bold, x.italic)?;
                 let align = match x.align.as_str() {
                     "left" => "0",
                     "right" => "w-text_w",
@@ -629,10 +709,7 @@ fn graph(
                     f += &schedule(dir, &target, clip.len, fps, typography)?
                 }
                 f += &format!(
-                    ",{target}=textfile={name}:expansion=none:font='{}{}{}':fontcolor=0x{}:x={align}:y=(h-text_h)/2",
-                    x.font,
-                    if x.bold { " Bold" } else { "" },
-                    if x.italic { " Italic" } else { "" },
+                    ",{target}=textfile={name}:expansion=none:{font}:fontcolor=0x{}:x={align}:y=(h-text_h)/2",
                     color(&x.color)?
                 );
                 for (k, v) in typography(0) {
@@ -645,7 +722,6 @@ fn graph(
                 lines.push(format!("[v{top}]split[under{n}][fx{n}]"));
                 f = format!("[fx{n}]trim=start={delay}:duration={d},setpts=PTS-STARTPTS")
             }
-            let chain = effects(dir, s, x, n, offset, clip.len, fps)?;
             if chain.is_empty() {
                 f += ",format=rgba"
             } else {
@@ -675,7 +751,9 @@ fn graph(
                     |i| vec![("aa", x.at("opacity", (offset + i) as f64, 1.))],
                 )?
             }
-            f += &format!(",colorchannelmixer@op{n}=aa={}", param("opacity", 1.));
+            if x.keys.contains_key("opacity") || param("opacity", 1.) != 1. {
+                f += &format!(",colorchannelmixer@op{n}=aa={}", param("opacity", 1.));
+            }
             let mut slide = String::new();
             if x.fade > offset {
                 let progress = format!("clip((T*{fps}+{offset})/{},0,1)", x.fade);
@@ -711,7 +789,12 @@ fn graph(
                     x.fade_out as f64 / fps
                 )
             }
-            f += &format!(",setpts=PTS+{delay}/TB[layer{n}]");
+            // All picture layers are on the sequence grid by this point.
+            // Add an integer frame offset to avoid rounding a cut one frame early.
+            f += &format!(
+                ",settb=expr=1/({fps}),setpts=PTS+{}[layer{n}]",
+                start - o.start
+            );
             lines.push(f);
             let base = if t.kind == "adjustment" {
                 format!("under{n}")
@@ -738,10 +821,16 @@ fn graph(
         }
     }
     if video {
-        let before = sample_span(0, o.start - origin, fps, o.fps);
-        let frames = sample_span(0, o.end - origin, fps, o.fps) - before;
-        let shift = (o.start - origin) as f64 / fps - before as f64 / o.fps;
-        lines.push(format!("[v{top}]settb=AVTB,setpts=PTS+({shift})/TB,fps={}:start_time=0,tpad=stop=1:stop_mode=clone,trim=end_frame={},setsar=1[v]",o.fps,frames.max(1)))
+        if o.fps == fps {
+            // A one-frame composite can have its EOF timestamp at the first
+            // PTS. Resampling it again then drops the only frame.
+            lines.push(format!("[v{top}]setsar=1[v]"));
+        } else {
+            let before = sample_span(0, o.start - origin, fps, o.fps);
+            let frames = sample_span(0, o.end - origin, fps, o.fps) - before;
+            let shift = (o.start - origin) as f64 / fps - before as f64 / o.fps;
+            lines.push(format!("[v{top}]settb=AVTB,setpts=PTS+({shift})/TB,fps={}:start_time=0,tpad=stop=1:stop_mode=clone,trim=end_frame={},setsar=1[v]",o.fps,frames.max(1)))
+        }
     }
     if audio {
         lines.push(format!(
@@ -761,7 +850,7 @@ fn graph(
     fs::write(dir.join("graph.txt"), lines.join(";\n"))?;
     c.args(["-filter_complex_script", "graph.txt"]);
     if mode == "both" {
-        return Ok(());
+        return Ok(inputs);
     }
     if video {
         c.args(["-map", "[v]"]);
@@ -769,7 +858,7 @@ fn graph(
     if audio {
         c.args(["-map", "[a]"]);
     }
-    Ok(())
+    Ok(inputs)
 }
 
 pub fn normalize(p: &Project, mut o: Output) -> Result<Output> {
@@ -814,7 +903,50 @@ pub fn normalize(p: &Project, mut o: Output) -> Result<Output> {
         ),
         "unknown encoder"
     );
+    ensure!(
+        (o.mbps == 0. || (0.1..=1000.).contains(&o.mbps))
+            && (o.max_mbps == 0.
+                || (o.mbps > 0.
+                    && (o.mbps..=1000.).contains(&o.max_mbps)
+                    && (o.codec.starts_with("lib") || o.codec.ends_with("_nvenc"))))
+            && (!o.cbr || (o.mbps > 0. && o.codec.ends_with("_nvenc") && o.max_mbps == 0.)),
+        "Check bitrate settings. Maximum must cover the target. CBR requires NVENC and a target only."
+    );
     Ok(o)
+}
+
+fn rate_control(c: &mut Command, o: &Output) {
+    if o.codec == "prores_ks" {
+        return;
+    }
+    let nvenc = o.codec.ends_with("_nvenc");
+    let software = o.codec.starts_with("lib");
+    if nvenc {
+        c.args([
+            "-preset",
+            "p3",
+            "-tune",
+            "hq",
+            "-rc",
+            if o.cbr { "cbr" } else { "vbr" },
+        ]);
+    } else if software {
+        c.args(["-preset", if o.preview { "ultrafast" } else { "medium" }]);
+    }
+    if o.mbps == 0. && (nvenc || software) {
+        if nvenc {
+            c.args(["-cq", &o.crf.to_string(), "-b:v", "0"]);
+        } else {
+            c.args(["-crf", &o.crf.to_string()]);
+        }
+        return;
+    }
+    let bps = |mbps: f64| ((mbps * 1_000_000.).round() as u64).to_string();
+    c.args(["-b:v", &bps(if o.mbps > 0. { o.mbps } else { 20. })]);
+    let peak = if o.cbr { o.mbps } else { o.max_mbps };
+    if peak > 0. {
+        c.args(["-maxrate:v", &bps(peak), "-bufsize:v", &bps(peak * 2.)]);
+    }
 }
 pub(crate) fn preflight(s: &Store, p: &Project, o: &Output, mode: &str) -> Result<()> {
     let mut missing = vec![];
@@ -872,8 +1004,11 @@ pub(crate) fn next_boundary(p: &Project, o: &Output, a: i64, sound: bool) -> i64
         .map(|x| x.start)
         .collect();
     starts.sort();
-    if starts.len() > 24 {
-        b = starts[24]
+    // Each video input opens its own decoder before the graph can emit a frame.
+    // Limit future starts without splitting simultaneous layers or long single shots.
+    let ahead = if sound { 24 } else { 4 };
+    if let Some(&cut) = starts.get(ahead) {
+        b = cut;
     }
     // Reverse buffers decoded frames. Bound memory per source instead of retaining 30 seconds of 8K.
     for clip in &p.clips {
@@ -905,6 +1040,36 @@ pub(crate) fn mix_samples(s: &Store, p: &Project, o: &Output, cancel: &Cancel) -
         "incomplete audio mix"
     );
     Ok(raw)
+}
+
+// Older FFmpeg builds only report packets after the encoder drains its queue.
+fn supports_frame_stats() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        ff().args(["-h", "full"]).output().is_ok_and(|help| {
+            String::from_utf8_lossy(&help.stdout).contains("-stats_enc_pre_fmt")
+        })
+    })
+}
+
+// Read only the tail so frequent updates stay cheap on long exports.
+fn encoder_progress(report: &Path, frames: Option<i64>, seconds: f64) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(report).ok()?;
+    let offset = file.metadata().ok()?.len().saturating_sub(4096);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut log = String::new();
+    file.read_to_string(&mut log).ok()?;
+    let latest = |key: &str| {
+        log.lines().rev().find_map(|line| {
+            let value = line.strip_prefix(key)?.trim().parse::<u64>().ok()?;
+            Some(value as f64)
+        })
+    };
+    if let Some(total) = frames && let Some(done) = latest("frame=") {
+        return Some((done / total.max(1) as f64).min(1.));
+    }
+    Some((latest("out_time_us=")? / 1e6 / seconds).min(1.))
 }
 
 pub fn export(
@@ -944,6 +1109,9 @@ pub fn export(
         "wav" => &["wav"],
         _ => &["wav", "video"],
     };
+    let filter_threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 12))
+        .to_string();
     let audio_weight = if mode == "wav" { 0.95 } else { 0.15 };
     for &pass in passes {
         let mut files = vec![];
@@ -963,7 +1131,10 @@ pub fn export(
                 ..o.clone()
             };
             let mut c = ff();
-            c.current_dir(dir).args(["-filter_complex_threads", "2"]);
+            c.current_dir(dir).args([
+                "-filter_complex_threads",
+                if sound { "2" } else { &filter_threads },
+            ]);
             graph(s, p, &chunk, dir, &mut c, pass, o.start)?;
             let name = format!(
                 "chunk{}.{}",
@@ -994,22 +1165,46 @@ pub fn export(
                             "yuv420p"
                         },
                     ]);
-                    if o.codec.starts_with("lib") {
-                        c.args(["-preset", if o.preview { "ultrafast" } else { "medium" }]);
-                        if o.mbps == 0 {
-                            c.args(["-crf", &o.crf.to_string()]);
-                        }
-                    }
-                    if o.mbps > 0 || !o.codec.starts_with("lib") && o.codec != "prores_ks" {
-                        c.args([
-                            "-b:v",
-                            &format!("{}M", if o.mbps > 0 { o.mbps } else { 20 }),
-                        ]);
-                    }
+                    rate_control(&mut c, &o);
                 }
             }
-            c.arg(&name);
-            run(&mut c, cancel)?;
+            let frames_in = (pass == "video" && supports_frame_stats()).then(|| {
+                let stats = format!("{name}.frames");
+                c.arg("-stats_enc_pre:v:0").arg(&stats)
+                    .args(["-stats_enc_pre_fmt:v:0", "frame={n}"]);
+                dir.join(stats)
+            });
+            let report = dir.join(format!("{name}.progress"));
+            c.args(["-stats_period", "0.1", "-progress"]).arg(&report).arg(&name);
+            let weight = |frame: f64| {
+                let fraction = (frame - o.start as f64) / (o.end - o.start) as f64;
+                if sound {
+                    fraction * audio_weight
+                } else if pass == "png" {
+                    0.95
+                } else {
+                    audio_weight + fraction * (0.95 - audio_weight)
+                }
+            };
+            let mut last = a as f64;
+            run_with_tick(&mut c, cancel, || {
+                let seconds = (b - a) as f64 / p.settings.fps;
+                let encoded = encoder_progress(&report, (!sound).then_some(count), seconds);
+                let submitted = frames_in.as_ref().and_then(|file| {
+                    // FFmpeg numbers submitted frames from zero.
+                    encoder_progress(file, Some(count), seconds)
+                        .map(|v| (v + 1. / count.max(1) as f64).min(1.))
+                });
+                if let Some(fraction) = encoded.into_iter().chain(submitted).reduce(f64::max) {
+                    let frame = a as f64 + fraction * (b - a) as f64;
+                    if frame > last {
+                        // Only advance to the next pass once the encoder exits successfully.
+                        let limit = if sound { audio_weight } else { 0.95 };
+                        progress(weight(frame).min(limit - 0.0001));
+                        last = frame;
+                    }
+                }
+            })?;
             if sound {
                 files.push(format!("file '{name}'"));
             } else {
@@ -1019,14 +1214,7 @@ pub fn export(
                 ));
             }
             a = b;
-            let completion = (a - o.start) as f64 / (o.end - o.start) as f64;
-            progress(if sound {
-                completion * audio_weight
-            } else if pass == "png" {
-                0.95
-            } else {
-                audio_weight + completion * (0.95 - audio_weight)
-            });
+            progress(weight(a as f64));
         }
         fs::write(dir.join(format!("{pass}.txt")), files.join("\n"))?;
     }
@@ -1063,7 +1251,18 @@ pub fn export(
                 c.args(["-tag:v", "hvc1"]);
             }
         }
-        run(c.arg(&dest), cancel)?;
+        let report = dir.join("finish.progress");
+        c.args(["-stats_period", "0.1", "-progress"]).arg(&report).arg(&dest);
+        let seconds = (o.end - o.start) as f64 / p.settings.fps;
+        let mut last = 0.;
+        run_with_tick(&mut c, cancel, || {
+            if let Some(fraction) = encoder_progress(&report, None, seconds)
+                && fraction > last
+            {
+                last = fraction;
+                progress(0.95 + 0.0499 * fraction);
+            }
+        })?;
         dest
     };
     publish(&dest, &path)?;
@@ -1082,12 +1281,35 @@ fn publish(dest: &Path, path: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub struct PictureInput {
+    pub start: i64,
+    pub stop: i64,
+    pub proxy: bool,
+    pub still: bool,
+    pub path: std::path::PathBuf,
+}
 pub struct Frames {
+    pub inputs: Vec<PictureInput>,
     pub rgb: Vec<u8>,
     pub samples: Vec<f32>,
     pub size: [usize; 2],
     pub first: i64,
     pub count: usize,
+}
+// The monitor quality setting limits the long edge in either orientation.
+pub fn monitor_width(p: &Project, edge: u32) -> u32 {
+    let settings = &p.settings;
+    if settings.height <= settings.width {
+        return edge;
+    }
+    ((edge as f64 * settings.width as f64 / settings.height as f64 / 2.).round() as u32 * 2).max(16)
+}
+
+pub fn playback_chunk(p: &Project, width: u32) -> i64 {
+    let [w, h] = preview_size(p, width);
+    let bytes_per_frame = w as i64 * h as i64 * 3;
+    let cap = if p.settings.battery { 12 } else { 32 } * 1024 * 1024;
+    ((p.settings.fps * 0.8).ceil().clamp(4., 48.) as i64).min((cap / bytes_per_frame).max(1))
 }
 pub fn preview_size(p: &Project, width: u32) -> [u32; 2] {
     let width = width.min(
@@ -1125,8 +1347,11 @@ pub fn frames(
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
     let mut c = ff();
-    c.current_dir(dir).args(["-filter_complex_threads", "2"]);
-    graph(
+    c.current_dir(dir).args([
+        "-filter_complex_threads",
+        if p.settings.battery { "2" } else { "4" },
+    ]);
+    let inputs = graph(
         s,
         p,
         &o,
@@ -1137,14 +1362,16 @@ pub fn frames(
     )?;
     if audio {
         c.args([
-            "-map", "[v]", "-pix_fmt", "rgb24", "-f", "rawvideo", "v.raw", "-map", "[a]", "-ac",
+            "-map", "[v]", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1", "-map", "[a]", "-ac",
             "2", "-ar", "48000", "-f", "f32le", "a.raw",
         ]);
     } else {
-        c.args(["-pix_fmt", "rgb24", "-f", "rawvideo", "v.raw"]);
+        c.args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
     }
-    run(&mut c, cancel)?;
-    let rgb = fs::read(dir.join("v.raw"))?;
+    let expected = (count as usize)
+        .checked_mul(width as usize * height as usize * 3)
+        .context("preview frame buffer too large")?;
+    let rgb = preview_rgb(&mut c, cancel, expected)?;
     let samples = if !audio {
         vec![]
     } else {
@@ -1154,9 +1381,20 @@ pub fn frames(
             .collect()
     };
     let size = [width as usize, height as usize];
-    let count = rgb.len() / (size[0] * size[1] * 3);
-    ensure!(count > 0, "no preview frame");
+    let count = count as usize;
+    ensure!(
+        rgb.len() == expected,
+        "Incomplete preview at frame {start}. Expected {count} frames, received {}.",
+        rgb.len() / (size[0] * size[1] * 3)
+    );
+    if audio {
+        ensure!(
+            samples.len() as i64 == 2 * sample_span(o.start, o.end, p.settings.fps, 48000.),
+            "Incomplete audio at frame {start}"
+        );
+    }
     Ok(Frames {
+        inputs,
         rgb,
         samples,
         size,
@@ -1169,6 +1407,191 @@ pub fn frames(
 mod animation_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[ignore = "read-only benchmark, set ADOVINCI_BENCH_PROJECT"]
+    fn preview_benchmark() -> Result<()> {
+        let s = Store::new(std::env::var("ADOVINCI_BENCH_PROJECT")?)?;
+        let p = s.read()?;
+        let token = Cancel::default();
+        let fps = p.settings.fps;
+        ensure!(p.end() > 0, "empty benchmark sequence");
+        let width = monitor_width(&p, 640);
+        let [w, h] = preview_size(&p, width);
+        let chunk = playback_chunk(&p, width);
+        for first in [0, 1, 3, 74, p.end() - 1] {
+            if !(0..p.end()).contains(&first) {
+                continue;
+            }
+            let start = std::time::Instant::now();
+            let data = frames(&s, &p, first, 1, width, true, false, &token)?;
+            println!(
+                "frame {first} elapsed {:?} peak {}",
+                start.elapsed(),
+                data.rgb.iter().max().unwrap()
+            );
+        }
+        let mut proxies = std::collections::HashSet::new();
+        let mut originals = std::collections::HashSet::new();
+        let mut timings = vec![];
+        let mut audio = 0;
+        let start = std::time::Instant::now();
+        for first in (0..p.end()).step_by(chunk as usize) {
+            let count = chunk.min(p.end() - first);
+            let before = std::time::Instant::now();
+            let data = frames(&s, &p, first, count, width, true, true, &token)?;
+            audio += data.samples.len() / 2;
+            for input in data.inputs.iter().filter(|i| !i.still) {
+                if input.proxy {
+                    proxies.insert(input.path.clone());
+                } else {
+                    originals.insert(input.path.clone());
+                }
+            }
+            timings.push(before.elapsed());
+            if first % (chunk * 10) == 0 {
+                println!("frame {first}   {:?}", before.elapsed());
+            }
+        }
+        assert_eq!(audio as i64, sample_span(0, p.end(), fps, 48000.));
+        let startup = timings.iter().take(2).sum::<std::time::Duration>();
+        timings.sort();
+        println!(
+            "{w}x{h}, {} frames, {audio} stereo pairs, {} proxies, {} originals, duration {:.2}s rendered in {:?}, startup {startup:?}, median {:?}, max {:?}",
+            p.end(),
+            proxies.len(),
+            originals.len(),
+            p.end() as f64 / fps,
+            start.elapsed(),
+            timings[timings.len() / 2],
+            timings.last().unwrap()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encoder_rate_modes() -> Result<()> {
+        let mut o: Output = serde_json::from_str(r#"{"mbps":12}"#)?;
+        assert_eq!(o.mbps, 12.);
+        assert!(!o.cbr);
+        let args = |o: &Output| {
+            let mut cmd = Command::new("ffmpeg");
+            rate_control(&mut cmd, o);
+            cmd.get_args()
+                .map(|a| a.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        o.mbps = 12.5;
+        o.max_mbps = 18.;
+        assert!(args(&o).contains("-b:v 12500000 -maxrate:v 18000000 -bufsize:v 36000000"));
+        o.end = 30;
+        o.cbr = true;
+        o.codec = "h264_nvenc".into();
+        assert!(normalize(&Project::default(), o.clone()).is_err());
+        o.max_mbps = 0.;
+        assert!(normalize(&Project::default(), o.clone()).is_ok());
+        assert!(args(&o).contains("-rc cbr -b:v 12500000 -maxrate:v 12500000 -bufsize:v 25000000"));
+        o.cbr = false;
+        o.mbps = 0.;
+        assert!(args(&o).contains("-rc vbr -cq 18 -b:v 0"));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_track_switches_and_proxy_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("switches.ado"))?;
+        let token = Cancel::default();
+        let path = dir.path().join("video.mp4");
+        run(
+            ff().args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=160x90:r=24000/1001:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=1",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&path),
+            &token,
+        )?;
+        let mut asset = probe(&store, &path)?;
+        fs::copy(&path, dir.path().join("proxy.mp4"))?;
+        asset.proxy = "proxy.mp4".into();
+        let p = Project::default().apply(&[
+            json!({"op":"add_media","value":asset}),
+            json!({"op":"place","value":{"track":"V1","media":asset.id,"len":24}}),
+            json!({"op":"place","value":{"track":"A1","media":asset.id,"len":24}}),
+        ])?;
+        let patch = |id: &str, field: &str| {
+            p.apply(&[json!({"op":"track","id":id,"value":{(field):true}})])
+        };
+        let preview = |q: &Project| frames(&store, q, 1, 1, 160, true, true, &token);
+        let active = preview(&p)?;
+        assert!(active.inputs[0].proxy);
+        assert!(active.rgb[0] > 200);
+        assert!(active.samples.iter().any(|x| x.abs() > 0.01));
+        let hidden = preview(&patch("V1", "hidden")?)?;
+        assert!(hidden.inputs.is_empty());
+        assert!(hidden.rgb.iter().all(|v| *v < 5));
+        assert_eq!(hidden.samples, active.samples);
+        for (track, field) in [("A1", "mute"), ("A2", "solo")] {
+            let silent = preview(&patch(track, field)?)?;
+            assert!(silent.samples.iter().all(|v| *v == 0.));
+            assert_eq!(silent.rgb, active.rgb);
+        }
+        assert_eq!(preview(&patch("A1", "solo")?)?.samples, active.samples);
+        fs::remove_file(dir.path().join("proxy.mp4"))?;
+        let fallback = preview(&p)?;
+        assert!(!fallback.inputs[0].proxy);
+        assert_eq!(fallback.rgb, active.rgb);
+        Ok(())
+    }
+
+    #[test]
+    fn adjustment_changes_pixels_only_when_active() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("grade.ado"))?;
+        let mut p = Project::default().apply(&[json!({
+            "op":"place","value":{"track":"FX","start":5,"len":10,
+                "effects":[{"kind":"grade","params":{"brightness":0.5}}]}
+        })])?;
+        let pixels = |project: &Project, frame| -> Result<Vec<u8>> {
+            Ok(frames(
+                &store,
+                project,
+                frame,
+                1,
+                160,
+                false,
+                false,
+                &Cancel::default(),
+            )?
+            .rgb)
+        };
+        let baseline = pixels(&p, 4)?;
+        let graded = pixels(&p, 7)?;
+        assert_eq!(graded.len(), baseline.len());
+        assert!(
+            graded
+                .iter()
+                .zip(&baseline)
+                .all(|(a, b)| a.abs_diff(*b) > 60)
+        );
+        p.clips[0].effects[0].off = true;
+        assert_eq!(pixels(&p, 7)?, baseline);
+        p.clips[0].effects[0].off = false;
+        p.tracks.iter_mut().find(|t| t.id == "FX").unwrap().hidden = true;
+        assert_eq!(pixels(&p, 7)?, baseline);
+        Ok(())
+    }
 
     #[test]
     fn key_commands_survive_seek_and_are_accepted_by_ffmpeg() -> Result<()> {

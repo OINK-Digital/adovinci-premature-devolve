@@ -53,7 +53,7 @@ impl Editor {
             .asset(&cue.media)
             .and_then(|m| api::source(&self.p, m))
         {
-            self.assets.selected = cue.media.clone();
+            self.assets.select(cue.media.clone());
             self.selected.clear();
             self.player.source = Some(source);
             self.player
@@ -311,7 +311,7 @@ impl Editor {
                             && let Ok(mut src)=self.p.asset(id).and_then(|m|api::source(&self.p,m)){
                                 for c in src.clips.iter_mut().filter(|c|c.track=="V1"){c.params=view.clone()}
                                 self.player.invalidate();
-                                self.assets.selected=id.into();
+                                self.assets.select(id.into());
                                 self.player.source=Some(src);
                                 self.player.seek((seconds*self.p.settings.fps).round() as i64);
                         }

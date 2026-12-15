@@ -21,6 +21,7 @@ use eframe::egui::*;
 use std::{collections::VecDeque, sync::mpsc, thread, time::Instant};
 pub struct Player {
     pub speaker: Option<Speaker>,
+    pub audio_error: String,
     pub scrub_audio: bool,
     pub scrub_info: String,
     scrub_count: u64,
@@ -36,6 +37,8 @@ pub struct Player {
     pub rgb: Vec<u8>,
     pub size: [usize; 2],
     pub error: String,
+    pub input_label: &'static str,
+    pub input_paths: String,
     rx: Option<mpsc::Receiver<Result<Arc<Frames>, String>>>,
     cancel: Cancel,
     queue: VecDeque<Arc<Frames>>,
@@ -58,8 +61,14 @@ impl Default for Player {
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
+        Self::new(speaker.ok(), error)
+    }
+}
+impl Player {
+    fn new(speaker: Option<Speaker>, error: String) -> Self {
         Self {
-            speaker: speaker.ok(),
+            speaker,
+            audio_error: error,
             scrub_audio: true,
             scrub_info: String::new(),
             scrub_count: 0,
@@ -74,7 +83,9 @@ impl Default for Player {
             texture: None,
             rgb: vec![],
             size: [0; 2],
-            error,
+            error: String::new(),
+            input_label: "",
+            input_paths: String::new(),
             rx: None,
             cancel: Default::default(),
             queue: VecDeque::new(),
@@ -97,6 +108,18 @@ impl Drop for Player {
     }
 }
 impl Player {
+    pub fn clear_picture(&mut self) {
+        self.texture = None;
+        self.rgb.clear();
+        self.size = [0; 2];
+        self.last = None;
+        self.input_paths.clear();
+        self.input_label = "";
+    }
+    pub fn pending(&self) -> bool {
+        self.dirty
+            || self.rx.is_some() && self.started.is_none() && (self.playing || self.last.is_none())
+    }
     pub fn invalidate(&mut self) {
         if self.scrub.is_some() {
             self.stop()
@@ -130,9 +153,28 @@ impl Player {
     pub fn buffered(&self) -> bool {
         self.started.is_some()
     }
+    pub fn reconnect_audio(&mut self) {
+        match Speaker::open() {
+            Ok(speaker) => {
+                self.speaker = Some(speaker);
+                self.audio_error.clear();
+                if self.playing {
+                    self.dirty = true;
+                }
+            }
+            Err(e) => self.audio_error = e.to_string(),
+        }
+    }
+    pub fn pause(&mut self) {
+        self.stop();
+        // Pausing during prebuffer or a seek must still resolve the playhead.
+        if self.last != Some(self.frame) {
+            self.dirty = true;
+        }
+    }
     pub fn toggle(&mut self) {
         if self.playing {
-            self.stop()
+            self.pause()
         } else {
             self.dirty = true;
             self.playing = true
@@ -140,6 +182,16 @@ impl Player {
     }
     pub fn tick(&mut self, ctx: &Context, s: &Store, p: &Project) {
         self.workers.retain(|h| !h.is_finished());
+        if self.speaker.as_ref().is_some_and(Speaker::failed) {
+            // A disconnected device stops consuming PCM permanently. Rebase
+            // the transport at the last displayed frame on the wall clock.
+            self.speaker = None;
+            self.audio_error =
+                "Audio device disconnected. Click to reconnect to the default output.".into();
+            if self.playing {
+                self.dirty = true;
+            }
+        }
         if self.scrub.is_some() {
             if ctx.input(|i| i.pointer.primary_down()) && !self.dirty {
                 self.update_scrub(ctx);
@@ -185,19 +237,22 @@ impl Player {
             self.error.clear();
             self.last = None;
             if end == 0 {
-                self.texture = None;
+                self.clear_picture();
                 return;
             }
             self.playing = play;
+            if !play {
+                self.frame = self.frame.clamp(0, end - 1);
+            }
             let reverse = self.rate < 0.;
             if play && (self.frame < a || self.frame >= b || reverse && self.frame == a) {
                 self.frame = if reverse { b - 1 } else { a }
             }
             self.base = self.frame;
             self.until = if reverse { a } else { b };
-            let (mut at, width, proxy) = (self.frame, self.width, self.proxy);
+            let (mut at, width, proxy) = (self.frame, monitor_width(&q, self.width), self.proxy);
             let store = s.clone();
-            let (tx, rx) = mpsc::sync_channel(1);
+            let (tx, rx) = mpsc::sync_channel(if play && !q.settings.battery { 2 } else { 1 });
             self.rx = Some(rx);
             self.cancel = Cancel::default();
             let cancel = self.cancel.clone();
@@ -207,15 +262,7 @@ impl Player {
                 self.queue.push_back(hit);
             } else {
                 self.workers.push(thread::spawn(move || {
-                    let [w, h] = preview_size(&q, width);
-                    let bytes_per_frame = w as i64 * h as i64 * 3;
-                    let cap = if q.settings.battery { 12 } else { 32 } * 1024 * 1024;
-                    let chunk = if play {
-                        ((fps * 0.8).ceil().clamp(4., 48.) as i64)
-                            .min((cap / bytes_per_frame).max(1))
-                    } else {
-                        1
-                    };
+                    let chunk = if play { playback_chunk(&q, width) } else { 1 };
                     loop {
                         if cancel.cancelled() {
                             break;
@@ -263,29 +310,37 @@ impl Player {
                     Ok(Ok(data)) => {
                         if self.playing {
                             if let Some(speaker) = &self.speaker {
+                                // Prepare rate changes before taking the callback lock.
+                                let adjusted;
+                                let pcm = if self.rate == 1. {
+                                    data.samples.as_slice()
+                                } else {
+                                    let len = sample_span(
+                                        data.first,
+                                        data.first + data.count as i64,
+                                        fps,
+                                        48000. / self.rate.abs(),
+                                    ) as usize;
+                                    adjusted = (0..len)
+                                        .flat_map(|i| {
+                                            let j = (i as f64 * self.rate.abs()) as usize;
+                                            let j = if self.rate < 0. {
+                                                (data.samples.len() / 2).saturating_sub(j + 1)
+                                            } else {
+                                                j
+                                            };
+                                            [
+                                                data.samples.get(j * 2).copied().unwrap_or(0.),
+                                                data.samples.get(j * 2 + 1).copied().unwrap_or(0.),
+                                            ]
+                                        })
+                                        .collect::<Vec<_>>();
+                                    adjusted.as_slice()
+                                };
                                 let mut state = speaker.queue.lock().unwrap();
-                                state.paused = self.preroll;
-                                let len = sample_span(
-                                    data.first,
-                                    data.first + data.count as i64,
-                                    fps,
-                                    48000. / self.rate.abs(),
-                                ) as usize;
-                                for i in 0..len {
-                                    let j = (i as f64 * self.rate.abs()) as usize;
-                                    let j = if self.rate < 0. {
-                                        data.samples.len().saturating_div(2).saturating_sub(j + 1)
-                                    } else {
-                                        j
-                                    };
-                                    for k in 0..2 {
-                                        state.pcm.push_back(
-                                            data.samples.get(j * 2 + k).copied().unwrap_or(0.),
-                                        )
-                                    }
-                                }
+                                state.paused = self.preroll || self.started.is_none();
+                                state.pcm.extend(pcm.iter().copied());
                             }
-                            self.started.get_or_insert_with(Instant::now);
                         }
 
                         self.queue.push_back(data);
@@ -295,9 +350,28 @@ impl Player {
                         self.stop();
                         return;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => self.rx = None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.rx = None;
+                        if self.queue.is_empty() && self.started.is_none() && self.last.is_none() {
+                            self.error = "Preview worker stopped before returning a frame".into();
+                            self.stop();
+                            return;
+                        }
+                    }
                     _ => {}
                 }
+            }
+        }
+        // Start the audio clock and picture together with a block in reserve.
+        // A short tail can exhaust the worker before the second block arrives.
+        if self.playing
+            && self.started.is_none()
+            && !self.queue.is_empty()
+            && (self.queue.len() >= 2 || self.rx.is_none())
+        {
+            self.started = Some(Instant::now());
+            if let Some(speaker) = &self.speaker {
+                speaker.queue.lock().unwrap().paused = self.preroll;
             }
         }
         if let Some(t) = self.started {
@@ -321,6 +395,9 @@ impl Player {
                 let again = self.repeat;
                 self.stop();
                 self.frame = if self.rate < 0. { a } else { b - 1 };
+                if !again && self.last != Some(self.frame) {
+                    self.dirty = true;
+                }
                 if again {
                     self.frame = if self.rate < 0. { b - 1 } else { a };
                     self.toggle()
@@ -368,7 +445,13 @@ impl Player {
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "No picture",
+                if !self.error.is_empty() {
+                    "Preview unavailable"
+                } else if self.pending() || self.scrubbing() {
+                    "Loading preview..."
+                } else {
+                    "No picture"
+                },
                 FontId::proportional(15.),
                 Color32::GRAY,
             );
@@ -439,6 +522,7 @@ impl Player {
         let width = self
             .width
             .min(if project.settings.battery { 320 } else { 480 });
+        let width = monitor_width(&project, width);
         let proxy = self.proxy;
         let (tx, requests) = mpsc::channel::<Request>();
         let (result, rx) = mpsc::sync_channel(1);
@@ -548,6 +632,32 @@ impl Player {
         }
     }
     fn show_frame(&mut self, ctx: &Context, data: &Frames, index: usize) {
+        let frame = data.first + index as i64;
+        self.input_paths.clear();
+        let (mut proxy, mut original) = (false, false);
+        for input in data
+            .inputs
+            .iter()
+            .filter(|i| !i.still && i.start <= frame && frame < i.stop)
+        {
+            proxy |= input.proxy;
+            original |= !input.proxy;
+            if !self.input_paths.is_empty() {
+                self.input_paths.push('\n');
+            }
+            self.input_paths.push_str(if input.proxy {
+                "Proxy   "
+            } else {
+                "Original   "
+            });
+            self.input_paths.push_str(&input.path.to_string_lossy());
+        }
+        self.input_label = match (proxy, original) {
+            (true, true) => "Mixed sources",
+            (true, false) => "Using proxies",
+            (false, true) => "Using originals",
+            _ => "",
+        };
         let n = data.size[0] * data.size[1] * 3;
         let from = index * n;
         self.rgb.clear();
@@ -559,5 +669,118 @@ impl Player {
         } else {
             self.texture = Some(ctx.load_texture("program", img, TextureOptions::LINEAR))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portrait_and_landscape_have_the_same_preview_budget() {
+        let mut project = Project::default();
+        for (w, h, expected) in [
+            (1920, 1080, [640, 360]),
+            (1080, 1920, [360, 640]),
+            (1080, 1080, [640, 640]),
+        ] {
+            project.settings.width = w;
+            project.settings.height = h;
+            assert_eq!(
+                preview_size(&project, monitor_width(&project, 640)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only real-time player benchmark, set ADOVINCI_BENCH_PROJECT"]
+    fn clock_benchmark() -> anyhow::Result<()> {
+        benchmark(None)
+    }
+
+    #[test]
+    #[ignore = "read-only audio-clock benchmark, set ADOVINCI_BENCH_PROJECT"]
+    fn audio_clock_benchmark() -> anyhow::Result<()> {
+        benchmark(Some(Speaker::simulated()))
+    }
+
+    fn benchmark(speaker: Option<Speaker>) -> anyhow::Result<()> {
+        let store = Store::new(std::env::var("ADOVINCI_BENCH_PROJECT")?)?;
+        let project = store.read()?;
+        let ctx = Context::default();
+        let mut player = Player::new(speaker, String::new());
+        let began = Instant::now();
+        player.seek(0);
+        while player.last.is_none() {
+            player.tick(&ctx, &store, &project);
+            anyhow::ensure!(player.error.is_empty(), "{}", player.error);
+            anyhow::ensure!(began.elapsed().as_secs() < 10, "first frame timeout");
+            thread::sleep(Duration::from_millis(4));
+        }
+        println!("Initial frame {:?} {}", began.elapsed(), player.input_label);
+        let began = Instant::now();
+        player.toggle();
+        let mut start = None;
+        let mut misses = 0;
+        let mut displayed = 0;
+        let mut previous = None;
+        let mut last_change = began;
+        let mut largest_gap = Duration::ZERO;
+        let mut consumed = 0;
+        let mut underruns = 0;
+        let mut callbacks = 0;
+        let expected = sample_span(0, project.end(), project.settings.fps, 48000.) as usize;
+        while player.playing {
+            if let (Some(t), Some(speaker)) = (player.started, &player.speaker) {
+                let mut queue = speaker.queue.lock().unwrap();
+                while callbacks < t.elapsed().as_millis() / 10 && consumed < expected {
+                    // Each 10 ms device callback at 44.1 kHz consumes 480 mix samples.
+                    queue.fill(&mut [0.; 882], 2, 44100);
+                    if queue.played < (consumed + 480).min(expected) {
+                        underruns += 1;
+                    }
+                    consumed = queue.played;
+                    callbacks += 1;
+                }
+            }
+            player.tick(&ctx, &store, &project);
+            drop(ctx.tex_manager().write().take_delta());
+            anyhow::ensure!(player.error.is_empty(), "{}", player.error);
+            if player.buffered() {
+                start.get_or_insert_with(Instant::now);
+                if player.last != Some(player.frame) {
+                    misses += 1;
+                }
+                if player.last != previous {
+                    if previous.is_some() {
+                        largest_gap = largest_gap.max(last_change.elapsed());
+                    }
+                    previous = player.last;
+                    last_change = Instant::now();
+                    displayed += 1;
+                }
+            }
+            anyhow::ensure!(
+                began.elapsed().as_secs_f64() < 10. + project.end() as f64 / project.settings.fps,
+                "playback timeout"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let start = start.unwrap();
+        println!(
+            "Startup {:?}, playback {:?}, displayed {displayed} of {}, misses {misses}, longest gap {largest_gap:?}",
+            start - began,
+            start.elapsed(),
+            project.end()
+        );
+        if player.speaker.is_some() {
+            println!("Audio pairs consumed {consumed} of {expected}, underruns {underruns}");
+            assert_eq!(consumed, expected);
+            assert_eq!(underruns, 0);
+        }
+        assert_eq!(misses, 0);
+        assert_eq!(player.frame, project.end() - 1);
+        Ok(())
     }
 }

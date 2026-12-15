@@ -61,6 +61,7 @@ mod tests {
     use super::*;
     fn chunk(first: i64, audio: bool) -> Arc<Frames> {
         Arc::new(Frames {
+            inputs: vec![],
             first,
             count: 2,
             size: [2, 2],

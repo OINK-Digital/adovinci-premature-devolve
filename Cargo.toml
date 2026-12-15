@@ -23,3 +23,5 @@ hound = "3.5"
 uuid = { version = "1", features = ["v4"] }
 dunce = "1"
 display-info = "0.5"
+fontdb = "0.23"
+ab_glyph = "0.2"

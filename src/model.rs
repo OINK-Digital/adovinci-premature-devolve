@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 pub fn uid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
@@ -23,6 +23,8 @@ pub struct Media {
     pub correction: i64,
     pub after: String,
     pub bin: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub color: String,
     pub rating: i32,
     pub tags: String,
     pub fingerprint: String,
@@ -74,6 +76,8 @@ pub struct Track {
     pub id: String,
     pub kind: String,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub color: String,
     pub locked: bool,
     pub hidden: bool,
     pub mute: bool,
@@ -88,6 +92,7 @@ impl Default for Track {
             id: uid(),
             kind: "video".into(),
             name: "Video".into(),
+            color: String::new(),
             locked: false,
             hidden: false,
             mute: false,
@@ -274,6 +279,8 @@ pub struct Project {
     pub settings: Settings,
     pub tracks: Vec<Track>,
     pub media: Vec<Media>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bins: Vec<String>,
     pub clips: Vec<Clip>,
     pub markers: Vec<Marker>,
     pub offsets: Map<i64>,
@@ -304,6 +311,7 @@ impl Default for Project {
             })
             .collect(),
             media: vec![],
+            bins: vec![],
             clips: vec![],
             markers: vec![],
             offsets: Map::new(),
@@ -332,6 +340,21 @@ fn number(op: &Value, key: &str) -> Result<i64> {
     Ok(n)
 }
 impl Project {
+    pub fn media_bins(&self) -> BTreeSet<&str> {
+        let mut bins = BTreeSet::new();
+        for mut path in self
+            .bins
+            .iter()
+            .map(String::as_str)
+            .chain(self.media.iter().map(|m| m.bin.as_str()))
+        {
+            while !path.is_empty() && bins.insert(path) {
+                path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+        }
+        bins
+    }
+
     pub fn end(&self) -> i64 {
         self.clips.iter().map(Clip::end).max().unwrap_or(0)
     }
@@ -587,6 +610,17 @@ impl Project {
                 self.tracks.retain(|t| t.id != id)
             }
             "add_media" => self.media.push(serde_json::from_value(v.clone())?),
+            "add_bin" => {
+                let bin = field(op, "value")?;
+                ensure!(
+                    bin.split('/')
+                        .all(|name| !name.trim().is_empty() && !name.chars().any(char::is_control)),
+                    "invalid bin name"
+                );
+                if !self.bins.iter().any(|name| name == bin) {
+                    self.bins.push(bin.into());
+                }
+            }
             "media" => patch(
                 self.media
                     .iter_mut()
@@ -619,7 +653,14 @@ impl Project {
             }
             "remove_media" => {
                 self.asset(id)?;
-                self.media.retain(|m| m.id != id)
+                ensure!(
+                    self.clips.iter().all(|c| c.media != id),
+                    "media is used on the timeline"
+                );
+                self.media.retain(|m| m.id != id);
+                for media in self.media.iter_mut().filter(|m| m.after == id) {
+                    media.after.clear();
+                }
             }
             "extract" => {
                 let track = field(op, "track")?;

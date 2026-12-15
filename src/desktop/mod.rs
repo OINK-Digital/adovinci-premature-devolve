@@ -1,8 +1,10 @@
 mod dialogs;
 mod dialogue;
+mod export;
 mod inspector;
 mod library;
 mod timeline;
+mod titles;
 use crate::{player::Player, sound::*};
 use adovinci::{api, media::*, model::*, render::*, store::*};
 use anyhow::{Context as _, Result, ensure};
@@ -49,7 +51,7 @@ fn tc(frame: i64, fps: f64) -> String {
 }
 use adovinci::processing::{Queue, Task};
 enum Msg {
-    Scanned(Vec<PathBuf>),
+    Scanned(Vec<Task>),
     Added(Media),
     Ready(String, Value, String),
     Done(String),
@@ -67,6 +69,7 @@ struct Job {
     indexing: Option<String>,
     start: Instant,
     progress: f64,
+    last_progress: Instant,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -86,6 +89,11 @@ struct Assets {
     list: bool,
     filter: String,
     selected: String,
+    selection: std::collections::BTreeSet<String>,
+    anchor: String,
+    bin: Option<String>,
+    new_bin: Option<String>,
+    remove: Option<library::Removal>,
     next_load: Option<Instant>,
 }
 #[derive(Default)]
@@ -114,6 +122,7 @@ pub struct Editor {
     keys: Vec<Key>,
     track: String,
     zoom: f32,
+    compact_tracks: bool,
     drag: Option<timeline::Drag>,
     scroll_x: Option<f32>,
     snap: bool,
@@ -133,6 +142,9 @@ pub struct Editor {
     dialog: String,
     codex_brief: String,
     output: Output,
+    last_target: f64,
+    gpu_probe: Option<thread::JoinHandle<bool>>,
+    nvenc: bool,
     mix_report: Option<Value>,
     format: String,
     detach: bool,
@@ -141,6 +153,9 @@ pub struct Editor {
     display_poll: Instant,
     scope: String,
     preset: String,
+    font_picker: titles::FontPicker,
+    inspector_selection: String,
+    inspector_tab: inspector::Tab,
     ease: String,
     mark: i64,
 }
@@ -183,6 +198,7 @@ impl Editor {
             zoom: 3.,
             drag: None,
             scroll_x: Some(0.),
+            compact_tracks: false,
             snap: true,
             linked: true,
             isolated: false,
@@ -199,7 +215,10 @@ impl Editor {
             paused: false,
             dialog: String::new(),
             codex_brief: String::new(),
-            output: Default::default(),
+            output: export::defaults(false),
+            last_target: 6.,
+            gpu_probe: Some(thread::spawn(export::nvenc_available)),
+            nvenc: false,
             mix_report: None,
             format: "mp4".into(),
             detach: false,
@@ -208,6 +227,9 @@ impl Editor {
             display_poll: Instant::now() - Duration::from_secs(5),
             scope: "Picture".into(),
             preset: "Travel".into(),
+            font_picker: Default::default(),
+            inspector_selection: String::new(),
+            inspector_tab: Default::default(),
             ease: "smooth".into(),
             mark: 0,
         };
@@ -265,7 +287,8 @@ impl Editor {
                     .map(|t| t.id.clone())
                     .unwrap_or_default();
                 self.mix_report = None;
-                self.output = Default::default();
+                self.output = export::defaults(self.nvenc);
+                self.format = "mp4".into();
                 self.paused = false;
                 self.assets = Default::default();
                 self.voice = Voice {
@@ -274,7 +297,11 @@ impl Editor {
                     ..Default::default()
                 };
                 self.player.source = None;
-                self.player.texture = None;
+                self.player.clear_picture();
+                self.player.rate = 1.;
+                self.player.repeat = false;
+                self.player.preroll = false;
+                self.scope = "Picture".into();
                 self.player.invalidate();
                 self.player.seek(0);
                 self.selected.clear();
@@ -341,6 +368,16 @@ impl Editor {
         self.change("apply", vec![op])
     }
     fn poll(&mut self) {
+        if self
+            .gpu_probe
+            .as_ref()
+            .is_some_and(|probe| probe.is_finished())
+        {
+            self.nvenc = self.gpu_probe.take().unwrap().join().unwrap_or(false);
+            if self.output == export::defaults(false) {
+                self.output = export::defaults(self.nvenc);
+            }
+        }
         if self.last_poll.elapsed() < Duration::from_millis(350) {
             return;
         }
@@ -373,8 +410,10 @@ impl Editor {
             j.cancel.pause(
                 self.paused || j.background && (self.player.playing || self.player.scrubbing()),
             );
-            if j.cancel.progress() > 0. {
-                j.progress = j.cancel.progress()
+            let progress = j.cancel.progress();
+            if progress > 0. && progress != j.progress {
+                j.progress = progress;
+                j.last_progress = Instant::now();
             }
             match j.rx.try_recv() {
                 Ok(Msg::Progress(v)) => j.progress = v,
@@ -393,14 +432,26 @@ impl Editor {
                     }
                     self.job = None;
                     match msg {
-                        Msg::Scanned(list) => self.jobs.extend(list.into_iter().map(Task::Import)),
+                        Msg::Scanned(tasks) => self.jobs.extend(tasks),
                         Msg::Added(m) => {
                             if self.p.media.iter().any(|x| x.fingerprint == m.fingerprint) {
                                 self.status = format!("Duplicate skipped   /   {}", m.name)
                             } else {
                                 let id = m.id.clone();
-                                self.edit(json!({"op":"add_media","value":m}));
-                                self.assets.selected = id.clone();
+                                let mut ops = vec![json!({"op":"add_media","value":m})];
+                                if !m.bin.is_empty() && !self.p.bins.contains(&m.bin) {
+                                    ops.push(json!({"op":"add_bin","value":m.bin}));
+                                }
+                                self.change("apply", ops);
+                                if self.p.asset(&id).is_err() {
+                                    return;
+                                }
+                                if self.assets.selection.is_empty()
+                                    && self.selected.is_empty()
+                                    && self.assets.bin.as_ref().is_none_or(|bin| bin == &m.bin)
+                                {
+                                    self.assets.selected = id.clone();
+                                }
                                 if (self.p.settings.auto_proxy || m.raw)
                                     && m.width > 0
                                     && !m.still
@@ -466,8 +517,8 @@ impl Editor {
                 "Importing travel edits"
             }
             .into(),
-            Task::Scan(_) => "Scanning folders".into(),
-            Task::Import(f) => format!(
+            Task::Scan(_) | Task::ScanInto(..) => "Scanning folders".into(),
+            Task::Import(f) | Task::ImportInto(f, _) => format!(
                 "Import {}",
                 f.file_name().unwrap_or_default().to_string_lossy()
             ),
@@ -476,7 +527,11 @@ impl Editor {
                 self.p.asset(id).map(|m| m.name.as_str()).unwrap_or("")
             ),
             Task::Measure(..) => "Measuring audio".into(),
-            Task::Export(..) => "Export".into(),
+            Task::Export(o, path, _) => match path.extension().and_then(|ext| ext.to_str()) {
+                Some("png") => "Export PNG".into(),
+                Some("wav") => "Export WAV".into(),
+                _ => format!("Export / {}", export::encoder_name(&o.codec)),
+            },
         };
         let (tx, rx) = mpsc::channel();
         let cancel = Cancel::default();
@@ -485,7 +540,10 @@ impl Editor {
             worker: None,
             rx,
             cancel: cancel.clone(),
-            background: matches!(&task, Task::Process(_, _) | Task::Measure(..)),
+            background: matches!(
+                &task,
+                Task::Process(_, _) | Task::Measure(..)
+            ),
             name,
             indexing: match &task {
                 Task::Process(id, k) if k == "Index" || k == "Waveform" => Some(id.clone()),
@@ -493,6 +551,7 @@ impl Editor {
             },
             start: Instant::now(),
             progress: 0.,
+            last_progress: Instant::now(),
         });
         let p = self.p.clone();
         let ctx = ctx.clone();
@@ -525,8 +584,14 @@ impl Editor {
                             )))
                         }
                     }
-                    Task::Scan(list) => Ok(Msg::Scanned(files(&list))),
+                    Task::Scan(list) => Ok(Msg::Scanned(files(&list).into_iter().map(Task::Import).collect())),
+                    Task::ScanInto(list, bin) => Ok(Msg::Scanned(library::scan_into(&list, &bin))),
                     Task::Import(f) => Ok(Msg::Added(probe(&s, &f)?)),
+                    Task::ImportInto(f, bin) => {
+                        let mut media = probe(&s, &f)?;
+                        media.bin = bin;
+                        Ok(Msg::Added(media))
+                    }
                     Task::Process(id, k) => {
                         let m = p.asset(&id)?;
                         match k.as_str() {
@@ -541,7 +606,7 @@ impl Editor {
                                 return Ok(Msg::Ready(
                                     id,
                                     if k == "Draft 360"
-                                        || (k == "Proxy"
+                                        || (matches!(k.as_str(), "Proxy" | "Rebuild")
                                             && m.raw
                                             && std::env::var_os("INSTA360_SDK_CLI").is_none()
                                             && !s.resolve(&m.sphere).is_file())
@@ -572,10 +637,15 @@ impl Editor {
                             revision == p.revision,
                             "Project changed before export started. Review and export the current revision."
                         );
-                        export(&s, &p, o, &path, &cancel, |v| {
-                            let _ = tx.send(Msg::Progress(v));
-                        })?;
-                        Ok(Msg::Done(format!("Exported {}", path.display())))
+                        export::render_file(&s, &p, o, &path, &cancel, &ctx)?;
+                        let size = fs::metadata(&path)
+                            .map(|m| format!("  /  {}", export::file_size(m.len() as f64)))
+                            .unwrap_or_default();
+                        Ok(Msg::Done(format!(
+                            "Export complete 100%{}  /  {}",
+                            size,
+                            path.display()
+                        )))
                     }
                 }
             })();
@@ -737,6 +807,10 @@ impl eframe::App for Editor {
                 Err(e) => self.status = format!("Queue save failed • {e:#}"),
             }
         }
+        if let Some(job) = &self.job && matches!(job.task, Task::Export(..)) {
+            self.rendering(ctx, job);
+            return;
+        }
         TopBottomPanel::top("header").show(ctx, |ui| self.header(ui));
         TopBottomPanel::bottom("status").show(ctx, |ui| self.footer(ui));
         if let Some(s) = self.recovery.clone() {
@@ -817,12 +891,10 @@ impl eframe::App for Editor {
             .resizable(true)
             .show(ctx, |ui| self.library(ui));
         SidePanel::right("controls")
-            .default_width(280.)
+            .default_width(320.)
             .width_range(220.0..=480.)
             .resizable(true)
-            .show(ctx, |ui| {
-                ScrollArea::vertical().show(ui, |ui| self.inspector(ui));
-            });
+            .show(ctx, |ui| self.inspector(ui));
         CentralPanel::default().show(ctx, |ui| self.preview(ui));
         self.dialogs(ctx);
     }
@@ -926,6 +998,8 @@ impl Editor {
                 job.name
             ));
             ui.add(ProgressBar::new(job.progress as f32).show_percentage());
+        } else {
+            ui.label(&self.status);
         }
         for task in &self.jobs {
             ui.label(format!("Pending   {}", task.description(&self.p)));

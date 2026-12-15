@@ -353,7 +353,7 @@ impl Editor {
             self.player.dirty = true
         }
         if pressed(Key::K) {
-            self.player.stop();
+            self.player.pause();
             self.player.rate = 1.
         }
         if pressed(Key::ArrowLeft) {
@@ -506,6 +506,10 @@ impl Editor {
                     }
                 }
             });
+            ui.toggle_value(&mut self.compact_tracks, "Compact tracks")
+                .on_hover_text(
+                    "Fit more tracks and their switches without changing saved track heights",
+                );
             ui.toggle_value(&mut self.snap, "Snap")
                 .on_hover_text("S   •   Hold Shift while dragging to bypass snapping");
             if ui
@@ -586,6 +590,12 @@ impl Editor {
             .chain(self.p.tracks.iter().filter(|t| t.kind == "audio"))
             .cloned()
             .collect();
+        if self.compact_tracks {
+            for track in &mut tracks {
+                track.height = 36.;
+            }
+        }
+        let solo = tracks.iter().any(|t| t.kind == "audio" && t.solo);
         let height = tracks.iter().map(|t| t.height).sum::<f32>() + 3.;
         let mut width = (self.p.end().max(self.player.frame) as f32 * z + GUTTER + 500.)
             .max(ui.available_width() - 14.);
@@ -798,8 +808,19 @@ impl Editor {
                         Sense::click_and_drag(),
                     );
                     let selected = self.selected.contains(&c.id);
-                    let fill = if c.disabled {
+                    let bypassed = c.disabled
+                        || if t.kind == "audio" {
+                            t.mute || (solo && !t.solo)
+                        } else {
+                            t.hidden
+                        };
+                    let m = self.p.asset(&c.media).ok();
+                    let color = m.and_then(|m| library::label_color(&m.color))
+                        .or_else(|| library::label_color(&t.color));
+                    let fill = if bypassed {
                         Color32::from_gray(49)
+                    } else if let Some(color) = color {
+                        BASE.lerp_to_gamma(color, 0.44)
                     } else {
                         match t.kind.as_str() {
                             "audio" => Color32::from_rgb(16, 76, 68),
@@ -810,7 +831,9 @@ impl Editor {
                     };
                     let paint = painter.with_clip_rect(r.intersect(clip_rect));
                     paint.rect_filled(r, 2., fill);
-                    let m = self.p.asset(&c.media).ok();
+                    if let Some(color) = color.filter(|_| !bypassed) {
+                        paint.hline(r.x_range(), r.top() + 1., Stroke::new(2_f32, color));
+                    }
                     let visible = r.intersect(clip_rect);
                     if t.kind == "audio" {
                         if let Some(wave) = self.assets.waves.get(&c.media) {
@@ -839,7 +862,7 @@ impl Editor {
                                     center - pos * scale..=center + neg * scale,
                                     Stroke::new(
                                         1_f32,
-                                        if c.disabled {
+                                        if bypassed {
                                             DIM
                                         } else {
                                             Color32::from_rgb(133, 246, 206)
@@ -860,6 +883,9 @@ impl Editor {
                             Color32::WHITE,
                         );
                     }
+                    if bypassed {
+                        paint.rect_filled(r, 0., Color32::from_black_alpha(120));
+                    }
                     let name = m.map_or(
                         if c.text.is_empty() {
                             "Adjustment"
@@ -869,7 +895,9 @@ impl Editor {
                         |m| m.name.as_str(),
                     );
                     let delta = self.p.sync_delta(c).unwrap_or(0);
-                    let name = if delta != 0 {
+                    let name = if bypassed {
+                        format!("OFF   {name}")
+                    } else if delta != 0 {
                         format!("SYNC {delta:+}f  {name}")
                     } else if !c.link.is_empty() {
                         format!("[L]  {name}")
@@ -1012,24 +1040,17 @@ impl Editor {
                         Stroke::new(3_f32, MINT),
                     );
                 }
-                ui.scope_builder(UiBuilder::new().max_rect(header.shrink(4.)).id_salt(("header",&t.id)),|ui|{
-                    ui.set_clip_rect(ui.clip_rect().intersect(header));
-                    ui.spacing_mut().item_spacing.x=3.;
-                    ui.spacing_mut().button_padding=vec2(5.,2.);
-                    ui.horizontal(|ui|{
-                        let name=RichText::new(&t.name).strong().color(if active{MINT}else{Color32::WHITE});
-                        if ui.add_sized([78.,22.],Button::new(name).truncate().selected(active)).on_hover_text(format!("Target {} for cuts and ripple edits",t.name)).clicked(){
-                            self.track=t.id.clone();self.selected.clear();self.sequence();
-                        }
-                        let mut changed=ui.toggle_value(&mut t.locked,"L").on_hover_text("Lock").changed();
-                        if t.kind=="audio"{
-                            changed|=ui.toggle_value(&mut t.mute,"M").on_hover_text("Mute").changed();
-                            changed|=ui.toggle_value(&mut t.solo,"S").on_hover_text("Solo").changed();
-                        }else{changed|=ui.toggle_value(&mut t.hidden,"H").on_hover_text("Hide").changed()}
-                        if changed{patch_track=Some(json!({"op":"track","id":t.id,"value":{"locked":t.locked,"hidden":t.hidden,"mute":t.mute,"solo":t.solo}}))}
-                    });
-                    if header.height()>48.{ui.small(RichText::new(format!("{}   {}",t.kind.to_uppercase(),if t.locked{"LOCKED"}else if active{"TARGET"}else{""})).color(DIM));}
-                });
+                let before = (t.locked, t.hidden, t.mute, t.solo);
+                if track_header(ui, header, t, active, solo) {
+                    self.track = t.id.clone();
+                    self.selected.clear();
+                    self.sequence();
+                }
+                if before != (t.locked, t.hidden, t.mute, t.solo) {
+                    patch_track = Some(json!({"op":"track","id":t.id,"value":{
+                        "locked":t.locked,"hidden":t.hidden,"mute":t.mute,"solo":t.solo
+                    }}));
+                }
             }
             if let Some((anchor, base)) = &self.box_select
                 && let Some(pt) = pointer
@@ -1263,6 +1284,7 @@ impl Editor {
         };
         area.show_viewport(ui, draw);
         if let Some(op) = patch_track {
+            self.sequence();
             self.edit(op)
         }
         if let Some(f) = seek {
@@ -1291,7 +1313,164 @@ impl Editor {
         }
     }
 }
-const GUTTER: f32 = 168.;
+const GUTTER: f32 = 192.;
+
+// Fixed hit rectangles keep switches in the same columns even for long names,
+// minimum-height tracks and horizontally scrolled timelines.
+fn track_header(ui: &mut Ui, header: Rect, t: &mut Track, active: bool, solo: bool) -> bool {
+    let y = if header.height() >= 48. {
+        header.top() + 17.
+    } else {
+        header.center().y
+    };
+    let slot = |column: f32| {
+        Rect::from_center_size(pos2(header.right() - 20. - 31. * column, y), vec2(28., 26.))
+    };
+    let paint = ui.painter().with_clip_rect(header);
+    if let Some(color) = library::label_color(&t.color) {
+        paint.vline(header.left() + 3., header.y_range(), Stroke::new(3_f32, color));
+    }
+    let name = Rect::from_min_max(
+        pos2(header.left() + 7., y - 13.),
+        pos2(slot(2.).left() - 4., y + 13.),
+    );
+    let target = ui
+        .put(
+            name,
+            Button::new(RichText::new(&t.name).strong().color(if active {
+                MINT
+            } else {
+                Color32::WHITE
+            }))
+            .truncate()
+            .selected(active),
+        )
+        .on_hover_text(format!("Target {} for edits", t.name));
+    let switch = |rect: Rect, id: &str, text: &str, enabled: bool, color: Color32, tip: &str| {
+        let response = ui
+            .interact(rect, Id::new(("track-switch", &t.id, id)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        let fill = if enabled {
+            color
+        } else if response.hovered() {
+            Color32::from_gray(76)
+        } else {
+            BASE
+        };
+        paint.rect_filled(rect, 4., fill);
+        if !text.is_empty() {
+            paint.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(14.),
+                if enabled { BASE } else { Color32::WHITE },
+            );
+        }
+        response.clicked()
+    };
+    if switch(
+        slot(2.),
+        "lock",
+        "L",
+        t.locked,
+        DIM,
+        if t.locked {
+            "Unlock track"
+        } else {
+            "Lock track"
+        },
+    ) {
+        t.locked = !t.locked;
+    }
+    let status = if t.kind == "audio" {
+        if switch(
+            slot(1.),
+            "mute",
+            "M",
+            t.mute,
+            CORAL,
+            if t.mute { "Unmute track" } else { "Mute track" },
+        ) {
+            t.mute = !t.mute;
+        }
+        if switch(
+            slot(0.),
+            "solo",
+            "S",
+            t.solo,
+            Color32::from_rgb(249, 201, 83),
+            if t.solo { "Clear solo" } else { "Solo track" },
+        ) {
+            t.solo = !t.solo;
+        }
+        if t.mute {
+            "MUTED"
+        } else if t.solo {
+            "SOLO"
+        } else if solo {
+            "OTHER TRACK SOLO"
+        } else {
+            "AUDIO"
+        }
+    } else {
+        let eye = slot(1.).union(slot(0.));
+        if switch(
+            eye,
+            "visibility",
+            "",
+            false,
+            MINT,
+            if t.hidden {
+                "Show track in preview and export"
+            } else {
+                "Hide track in preview and export"
+            },
+        ) {
+            t.hidden = !t.hidden;
+        }
+        let center = eye.center();
+        let color = if t.hidden { CORAL } else { MINT };
+        let stroke = Stroke::new(1.7_f32, color);
+        for sign in [-1., 1.] {
+            let points = (-10..=10)
+                .map(|x| {
+                    let x = x as f32;
+                    center + vec2(x, sign * 6. * (1. - (x / 10.).powi(2)))
+                })
+                .collect();
+            paint.add(Shape::line(points, stroke));
+        }
+        paint.circle_filled(center, 3., color);
+        if t.hidden {
+            let d = vec2(10., 9.);
+            paint.line_segment([center - d, center + d], Stroke::new(4_f32, BASE));
+            paint.line_segment([center - d, center + d], stroke);
+            "HIDDEN"
+        } else {
+            match t.kind.as_str() {
+                "adjustment" => "ADJUSTMENT",
+                "title" => "TITLE",
+                _ => "VIDEO",
+            }
+        }
+    };
+    if header.height() >= 48. {
+        paint.text(
+            pos2(header.left() + 10., header.bottom() - 5.),
+            Align2::LEFT_BOTTOM,
+            if t.locked {
+                format!("{status}   LOCKED")
+            } else {
+                status.to_owned()
+            },
+            FontId::proportional(11.),
+            DIM,
+        );
+    }
+    target.clicked()
+}
 use eframe::egui::Key;
 #[derive(Clone, Copy, PartialEq)]
 enum Part {

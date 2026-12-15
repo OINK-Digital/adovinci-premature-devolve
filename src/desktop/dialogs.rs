@@ -10,11 +10,25 @@ impl Editor {
             } else {
                 label(ui, "PROGRAM")
             }
-            if ui.toggle_value(&mut self.player.proxy, "Proxy").changed() {
-                self.player.dirty = true
+            if ui.toggle_value(&mut self.player.proxy, "Prefer proxies")
+                .on_hover_text("Use a linked proxy when available. Hover the source status to see the files in this frame.")
+                .changed() {
+                self.player.invalidate()
+            }
+            if !self.player.error.is_empty() {
+                if ui.button(RichText::new("Retry preview").color(CORAL)).on_hover_text(&self.player.error).clicked() {
+                    self.player.invalidate();
+                }
+            } else if self.player.pending() {
+                ui.spinner();
+                ui.small(if self.player.playing {"Buffering"} else {"Loading"});
+            } else if !self.player.input_label.is_empty() {
+                let fallback = self.player.proxy && self.player.input_label != "Using proxies";
+                ui.colored_label(if fallback {CORAL} else {MINT}, self.player.input_label)
+                    .on_hover_text(&self.player.input_paths);
             }
             ComboBox::from_id_salt("quality")
-                .selected_text(format!("{} px", self.player.width))
+                .selected_text(format!("{} px long edge", self.player.width))
                 .show_ui(ui, |ui| {
                     for n in [320, 480, 640, 960, 1280] {
                         if ui
@@ -221,7 +235,17 @@ impl Editor {
                         }
                     }
                 });
-            meter(ui, self.player.level);
+            if self.player.speaker.is_none() {
+                if ui
+                    .button(RichText::new("Reconnect audio").color(CORAL))
+                    .on_hover_text(&self.player.audio_error)
+                    .clicked()
+                {
+                    self.player.reconnect_audio();
+                }
+            } else {
+                meter(ui, self.player.level);
+            }
         });
     }
     fn scopes(&self, ui: &mut Ui, size: Vec2) {
@@ -273,106 +297,15 @@ impl Editor {
             return;
         }
         let mut open = true;
-        Window::new(self.dialog.clone())
-            .open(&mut open)
-            .resizable(true)
-            .vscroll(true)
+        let window = Window::new(self.dialog.clone()).open(&mut open).resizable(true);
+        let window = if self.dialog == "Export" {
+            window.default_height((ctx.screen_rect().height() - 100.).clamp(240., 780.))
+        } else {
+            window.vscroll(true)
+        };
+        window
             .show(ctx, |ui| match self.dialog.as_str() {
-                "Export" => {
-                    let o = &mut self.output;
-                    ui.horizontal(|ui| {
-                        for (name, w, h) in [
-                            ("1080p", 1920, 1080),
-                            ("1440p", 2560, 1440),
-                            ("4K", 3840, 2160),
-                            ("Portrait", 1080, 1920),
-                            ("Square", 1080, 1080),
-                        ] {
-                            if ui.button(name).clicked() {
-                                o.width = w;
-                                o.height = h
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add(DragValue::new(&mut o.width).prefix("W "));
-                        ui.add(DragValue::new(&mut o.height).prefix("H "));
-                        ui.add(DragValue::new(&mut o.fps).suffix(" fps"));
-                    });
-                    ui.small("Zero inherits the sequence setting.");
-                    ui.horizontal(|ui| {
-                        combo(
-                            ui,
-                            "format",
-                            &mut self.format,
-                            &["mp4", "mov", "wav", "png"],
-                        );
-                        combo(
-                            ui,
-                            "codec",
-                            &mut o.codec,
-                            &[
-                                "libx264",
-                                "libx265",
-                                "prores_ks",
-                                "h264_nvenc",
-                                "hevc_nvenc",
-                                "h264_qsv",
-                                "hevc_qsv",
-                                "h264_amf",
-                                "hevc_amf",
-                                "h264_videotoolbox",
-                                "hevc_videotoolbox",
-                            ],
-                        );
-                    });
-                    ui.add(Slider::new(&mut o.crf, 0..=51).text("Software CRF"));
-                    ui.horizontal(|ui| {
-                        ui.add(DragValue::new(&mut o.mbps).suffix(" Mbps"));
-                        ui.add(DragValue::new(&mut o.kbps).suffix(" kbps audio"));
-                        ui.add(DragValue::new(&mut o.rate).suffix(" Hz"));
-                    });
-                    ui.checkbox(&mut o.preview, "Allow preview proxies");
-                    ui.checkbox(&mut o.hw_decode, "Hardware decode");
-                    ui.horizontal(|ui| {
-                        if ui.button("Entire sequence").clicked() {
-                            o.start = 0;
-                            o.end = 0
-                        }
-                        if let Some([a, b]) = self.p.range {
-                            if ui.button("In / out").clicked() {
-                                o.start = a;
-                                o.end = b
-                            }
-                        }
-                        if ui.button("Current frame").clicked() {
-                            o.start = self.player.frame;
-                            o.end = o.start + 1;
-                            self.format = "png".into()
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add(DragValue::new(&mut o.start).prefix("From "));
-                        ui.add(DragValue::new(&mut o.end).prefix("To "));
-                    });
-                    if self.format != "png" {
-                        self.mix_ui(ui);
-                    }
-                    if ui.button("Choose destination and export").clicked() {
-                        if let Some(path) = FileDialog::new()
-                            .set_file_name(format!("{}.{}", self.p.title, self.format))
-                            .save_file()
-                        {
-                            self.jobs.push_front(Task::Export(
-                                self.output.clone(),
-                                path,
-                                self.p.revision,
-                            ));
-                            self.player.stop();
-                            self.dialog.clear()
-                        }
-                    }
-                }
+                "Export" => self.export_ui(ui),
                 "Project" => {
                     let mut settings = self.p.settings.clone();
                     let mut title = self.p.title.clone();
@@ -681,7 +614,7 @@ fn meter(ui: &mut Ui, peak: f32) {
 use eframe::egui::Key;
 
 impl Editor {
-    fn mix_ui(&mut self, ui: &mut Ui) {
+    pub(super) fn mix_ui(&mut self, ui: &mut Ui) {
         let o = &self.output;
         ui.separator();
         let queued = self.jobs.iter().any(|j| matches!(j, Task::Measure(..)))

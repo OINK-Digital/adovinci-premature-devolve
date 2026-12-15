@@ -19,6 +19,8 @@ pub enum Task {
     },
     Scan(Vec<PathBuf>),
     Import(PathBuf),
+    ScanInto(Vec<PathBuf>, String),
+    ImportInto(PathBuf, String),
     Process(String, String),
     Measure(Output, u64),
     Export(Output, PathBuf, u64),
@@ -39,8 +41,8 @@ impl Task {
                 Self::label(k),
                 p.asset(id).map_or(id.as_str(), |m| &m.name)
             ),
-            Self::Scan(_) => "Scan folders".into(),
-            Self::Import(path) => format!("Import {}", path.display()),
+            Self::Scan(_) | Self::ScanInto(..) => "Scan folders".into(),
+            Self::Import(path) | Self::ImportInto(path, _) => format!("Import {}", path.display()),
             Self::Measure(..) => "Measure audio".into(),
             Self::Export(_, path, _) => format!("Export {}", path.display()),
             Self::Transfer { pack, .. } => {

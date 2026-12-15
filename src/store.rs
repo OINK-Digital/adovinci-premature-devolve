@@ -56,6 +56,16 @@ impl Store {
         fs2::FileExt::lock_exclusive(&f)?;
         Ok(f)
     }
+    pub fn clear_media_proxies(&self, ids: &[String], protected: &[String]) -> Result<u64> {
+        let _lock = self.lock()?;
+        let project = self.read()?;
+        crate::media::clear_generated_proxies(
+            self,
+            &project,
+            ids.iter().map(String::as_str),
+            protected,
+        )
+    }
     pub fn create(&self) -> Result<Project> {
         let _lock = self.lock()?;
         ensure!(

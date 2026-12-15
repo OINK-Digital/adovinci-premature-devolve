@@ -15,7 +15,21 @@ fn prop(
     let exists = keys.get(k).is_some_and(|v| v.iter().any(|x| x.frame == f));
     ui.push_id(k, |ui| {
         ui.horizontal(|ui| {
-            let response = ui.add_sized([90., 18.], Label::new(k.replace('_', " ")));
+            let caption = match k {
+                "hz" => "Frequency (Hz)".into(),
+                "rs" | "rm" | "rh" => "Red".into(),
+                "gs" | "gm" | "gh" => "Green".into(),
+                "bs" | "bm" | "bh" => "Blue".into(),
+                "r25" | "g25" | "b25" => "25% input".into(),
+                "r50" | "g50" | "b50" => "50% input".into(),
+                "r75" | "g75" | "b75" => "75% input".into(),
+                _ => format!(
+                    "{}{}",
+                    k[..1].to_ascii_uppercase(),
+                    k[1..].replace('_', " ")
+                ),
+            };
+            let response = ui.add_sized([100., 18.], Label::new(caption));
             response.context_menu(|ui| {
                 if ui.button("Copy keys").clicked() {
                     *copy = keys.get(k).cloned().unwrap_or_default();
@@ -104,93 +118,231 @@ fn prop(
         }
     });
 }
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub(super) enum Tab {
+    #[default]
+    Clip,
+    Title,
+    Effects,
+}
+
 impl Editor {
     pub(super) fn inspector(&mut self, ui: &mut Ui) {
         let Some(index) = self.selected.first().and_then(|id| self.p.index(id).ok()) else {
-            self.asset_controls(ui);
+            self.inspector_selection.clear();
+            ScrollArea::vertical().show(ui, |ui| self.asset_controls(ui));
             return;
         };
-        let orig = &self.p.clips[index];
-        let mut c = orig.clone();
-        let kind = &self.p.track(&c.track).unwrap().kind;
+        let mut c = self.p.clips[index].clone();
+        let track = self.p.track(&c.track).unwrap();
+        let kind = track.kind.clone();
+        let track_hidden = track.hidden;
         let audio = kind == "audio";
-        if let Some(delta) = self.p.sync_delta(&c).filter(|v| *v != 0) {
-            ui.colored_label(CORAL, format!("Audio offset {delta:+} frames"));
-            if ui.button("Resync audio to picture").clicked() {
-                match self.p.resync(&c) {
-                    Ok(op) => self.edit(op),
-                    Err(e) => self.status = e.to_string(),
-                }
-                return;
-            }
+        if self.inspector_selection != c.id {
+            self.inspector_selection.clone_from(&c.id);
+            self.inspector_tab = match kind.as_str() {
+                "title" => Tab::Title,
+                "adjustment" => Tab::Effects,
+                _ => Tab::Clip,
+            };
         }
-        label(ui, "CLIP CONTROLS");
-        ui.strong(
-            self.p
+
+        label(ui, "INSPECTOR");
+        let name = match kind.as_str() {
+            "title" => c
+                .text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("Title"),
+            "adjustment" => "Adjustment clip",
+            _ => self
+                .p
                 .asset(&c.media)
                 .map_or(kind.as_str(), |m| m.name.as_str()),
-        );
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut c.disabled, "Disabled");
-            ui.label(format!("{} selected", self.selected.len()));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Start");
-            ui.add(DragValue::new(&mut c.start).range(0..=1_000_000_000));
-            ui.label("Frames");
-            ui.add(DragValue::new(&mut c.len).range(1..=1_000_000_000));
-        });
-        if !c.media.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label("Source s");
-                ui.add(DragValue::new(&mut c.source).speed(0.01));
-                ui.label("Rate");
-                ui.add(DragValue::new(&mut c.speed).speed(0.01));
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Reverse").clicked() {
-                    c.speed = -c.speed
-                }
-                if !audio && ui.button("Freeze").clicked() {
-                    let at = (self.player.frame - c.start).clamp(0, c.len - 1);
-                    let index = if c.speed < 0. { c.len - 1 - at } else { at };
-                    c.source += index as f64 * c.speed.abs() / self.p.settings.fps;
-                    c.speed = 0.
-                }
-            });
-        }
-        if kind == "title" {
-            ui.text_edit_multiline(&mut c.text);
-            for (k, v) in [
-                ("Font", &mut c.font),
-                ("RGB", &mut c.color),
-                ("Backdrop", &mut c.background),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.label(k);
-                    ui.text_edit_singleline(v);
-                });
+        };
+        ui.add(Label::new(RichText::new(name).strong().size(17.)).truncate())
+            .on_hover_text(name);
+        ui.horizontal_wrapped(|ui| {
+            ui.small(format!("{}  ·  {} frames", c.track, c.len));
+            if self.selected.len() > 1 {
+                ui.small(format!("{} selected", self.selected.len()));
             }
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut c.bold, "Bold");
-                ui.checkbox(&mut c.italic, "Italic");
-                combo(ui, "align", &mut c.align, &["left", "center", "right"]);
-            });
-        }
-        ui.separator();
+        });
         ui.horizontal(|ui| {
-            ui.label("Key easing");
-            combo(
+            ui.selectable_value(&mut self.inspector_tab, Tab::Clip, "Clip");
+            if kind == "title" {
+                ui.selectable_value(&mut self.inspector_tab, Tab::Title, "Title");
+            }
+            ui.selectable_value(
+                &mut self.inspector_tab,
+                Tab::Effects,
+                format!("Effects ({})", c.effects.len()),
+            );
+        });
+        ui.separator();
+
+        let f = (self.player.frame - c.start).clamp(0, c.len - 1);
+        let mut ops = Vec::new();
+        let tab = self.inspector_tab;
+        ScrollArea::vertical()
+            .id_salt(("inspector", &c.id, tab))
+            .show(ui, |ui| {
+                if let Some(delta) = self.p.sync_delta(&c).filter(|v| *v != 0) {
+                    ui.colored_label(CORAL, format!("Audio offset {delta:+} frames"));
+                    if ui.button("Resync audio to picture").clicked() {
+                        match self.p.resync(&c) {
+                            Ok(op) => self.edit(op),
+                            Err(e) => self.status = e.to_string(),
+                        }
+                        return;
+                    }
+                }
+                match tab {
+                    Tab::Clip => self.clip_controls(ui, &mut c, audio, f),
+                    Tab::Title => {
+                        self.font_picker.show(ui, &mut c);
+                        ui.separator();
+                        self.key_easing(ui);
+                        for (k, default) in [("size", 80.), ("outline", 0.), ("shadow", 0.)] {
+                            prop(
+                                ui,
+                                &mut c.params,
+                                &mut c.keys,
+                                k,
+                                default,
+                                f,
+                                &self.ease,
+                                &mut self.keys,
+                            );
+                        }
+                    }
+                    Tab::Effects => {
+                        if kind == "adjustment" {
+                            let message = if track_hidden || c.disabled {
+                                "Bypassed. Enable the track and clip to see the grade."
+                            } else if self.player.frame < c.start || self.player.frame >= c.end() {
+                                "Move the playhead inside this clip to preview the adjustment."
+                            } else {
+                                "Effects apply to visible layers below."
+                            };
+                            ui.small(message);
+                        }
+                        if let Some(op) = self.effect_controls(ui, &mut c, audio, f) {
+                            ops.push(op);
+                        }
+                    }
+                }
+                self.apply_inspector_edit(index, &mut c, ops);
+                if tab == Tab::Clip {
+                    ui.separator();
+                    self.track_controls(ui);
+                }
+            });
+    }
+
+    fn apply_inspector_edit(&mut self, index: usize, c: &mut Clip, mut ops: Vec<Value>) {
+        let orig = &self.p.clips[index];
+        if json!(c) != json!(orig) {
+            if c.speed != orig.speed && c.speed != 0. && orig.speed != 0. {
+                c.len = (orig.len as f64 * orig.speed.abs() / c.speed.abs())
+                    .round()
+                    .max(1.) as i64
+            }
+            if self.linked
+                && !self.isolated
+                && !c.link.is_empty()
+                && (c.start, c.len, c.source, c.speed)
+                    != (orig.start, orig.len, orig.source, orig.speed)
+            {
+                for other in self
+                    .p
+                    .clips
+                    .iter()
+                    .filter(|x| x.id != c.id && x.link == c.link)
+                {
+                    let speed = if c.speed == orig.speed {
+                        other.speed
+                    } else {
+                        c.speed
+                    };
+                    ops.push(json!({
+                        "op": "clip",
+                        "id": other.id,
+                        "value": {
+                            "start": other.start + c.start - orig.start,
+                            "len": other.len + c.len - orig.len,
+                            "source": other.source + c.source - orig.source,
+                            "speed": speed
+                        }
+                    }));
+                }
+            }
+            let mut value = json!(c);
+            value.as_object_mut().unwrap().remove("id");
+            ops.push(json!({"op":"clip","id":c.id,"value":value}));
+        }
+        if !ops.is_empty() {
+            self.change("apply", ops)
+        }
+    }
+
+    fn key_easing(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("New key easing");
+            choice(
                 ui,
                 "ease",
                 &mut self.ease,
-                &["linear", "smooth", "in", "out", "hold"],
-            )
+                &[
+                    ("linear", "Linear"),
+                    ("smooth", "Smooth"),
+                    ("in", "Ease in"),
+                    ("out", "Ease out"),
+                    ("hold", "Hold"),
+                ],
+            );
         });
-        let f = (self.player.frame - c.start).clamp(0, c.len - 1);
+    }
+
+    fn clip_controls(&mut self, ui: &mut Ui, c: &mut Clip, audio: bool, f: i64) {
+        let mut enabled = !c.disabled;
+        ui.checkbox(&mut enabled, "Clip enabled");
+        c.disabled = !enabled;
+        ui.collapsing("Timing & speed", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Start");
+                ui.add(DragValue::new(&mut c.start).range(0..=1_000_000_000));
+                ui.label("Duration");
+                ui.add(
+                    DragValue::new(&mut c.len)
+                        .suffix(" fr")
+                        .range(1..=1_000_000_000),
+                );
+            });
+            if !c.media.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Source offset");
+                    ui.add(DragValue::new(&mut c.source).suffix(" s").speed(0.01));
+                    ui.label("Speed");
+                    ui.add(DragValue::new(&mut c.speed).suffix("×").speed(0.01));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Reverse").clicked() {
+                        c.speed = -c.speed
+                    }
+                    if !audio && ui.button("Freeze").clicked() {
+                        let at = (self.player.frame - c.start).clamp(0, c.len - 1);
+                        let index = if c.speed < 0. { c.len - 1 - at } else { at };
+                        c.source += index as f64 * c.speed.abs() / self.p.settings.fps;
+                        c.speed = 0.
+                    }
+                });
+            }
+        });
+        self.key_easing(ui);
         let mut group = |ui: &mut Ui, heading: &str, fields: &[(&str, f64)]| {
             CollapsingHeader::new(heading)
-                .default_open(heading != "Crop & anchor")
+                .default_open(matches!(heading, "Audio" | "Transform" | "Virtual camera"))
                 .show(ui, |ui| {
                     for &(k, d) in fields {
                         prop(
@@ -234,13 +386,6 @@ impl Editor {
                     ],
                 )
             }
-            if kind == "title" {
-                group(
-                    ui,
-                    "Typography",
-                    &[("size", 80.), ("outline", 0.), ("shadow", 0.)],
-                )
-            }
             group(
                 ui,
                 "Transform",
@@ -266,15 +411,8 @@ impl Editor {
                     ("flip_y", 0.),
                 ],
             );
-            ui.horizontal(|ui| {
-                ui.label("Blend");
-                combo(
-                    ui,
-                    "blend",
-                    &mut c.blend,
-                    &["normal", "multiply", "screen", "overlay", "addition"],
-                );
-            });
+            ui.separator();
+            blend(ui, &mut c.blend);
         }
         ui.collapsing("Transition & fades", |ui| {
             if !audio {
@@ -285,179 +423,330 @@ impl Editor {
                     &["dissolve", "black", "white", "wipe", "slide"],
                 )
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(DragValue::new(&mut c.fade).prefix("In "));
                 ui.add(DragValue::new(&mut c.fade_out).prefix("Out "));
                 ui.small("frames");
             });
         });
-        ui.separator();
-        label(ui, "EFFECTS");
-        let effects: &[&str] = if audio {
-            &["eq", "compress", "limit", "normalize", "duck"]
+    }
+}
+
+fn choice(ui: &mut Ui, id: &str, value: &mut String, options: &[(&str, &str)]) {
+    let caption = options
+        .iter()
+        .find(|(key, _)| *key == value.as_str())
+        .map_or(value.as_str(), |(_, caption)| *caption);
+    ComboBox::from_id_salt(id)
+        .selected_text(caption)
+        .show_ui(ui, |ui| {
+            for &(key, caption) in options {
+                ui.selectable_value(value, key.into(), caption);
+            }
+        });
+}
+
+fn blend(ui: &mut Ui, value: &mut String) {
+    const MODES: &[(&str, &str, &str)] = &[
+        ("normal", "Normal", "Composite using the clip’s opacity."),
+        (
+            "multiply",
+            "Multiply",
+            "Darkens the layers below. White has no effect.",
+        ),
+        (
+            "screen",
+            "Screen",
+            "Lightens the layers below. Black has no effect.",
+        ),
+        (
+            "overlay",
+            "Overlay",
+            "Increases contrast by blending light and dark areas differently.",
+        ),
+        ("addition", "Add", "Adds brightness to the layers below."),
+    ];
+    let (_, caption, detail) = MODES
+        .iter()
+        .find(|(key, _, _)| *key == value.as_str())
+        .unwrap_or(&MODES[0]);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Blend mode");
+        ComboBox::from_id_salt("blend")
+            .selected_text(*caption)
+            .show_ui(ui, |ui| {
+                for &(key, caption, detail) in MODES {
+                    ui.selectable_value(value, key.into(), caption)
+                        .on_hover_text(detail);
+                }
+            });
+    });
+    ui.small(*detail);
+}
+
+const COLOR: &[(&str, &str, &str)] = &[
+    (
+        "grade",
+        "Color grade",
+        "Exposure, contrast, saturation and color wheels",
+    ),
+    (
+        "curves",
+        "RGB curves",
+        "Shape shadows, midtones and highlights by channel",
+    ),
+    ("lut", "3D LUT", "Apply a look from a .cube file"),
+];
+const PICTURE: &[(&str, &str, &str)] = &[
+    ("blur", "Blur", "Soften picture detail"),
+    ("sharpen", "Sharpen", "Bring out edges and fine detail"),
+    ("vignette", "Vignette", "Darken the edges of the frame"),
+    ("stabilize", "Stabilize", "Reduce camera movement"),
+];
+const AUDIO: &[(&str, &str, &str)] = &[
+    ("eq", "Equalizer", "Boost or cut a frequency band"),
+    (
+        "compress",
+        "Compressor",
+        "Reduce the difference between loud and quiet sounds",
+    ),
+    ("limit", "Limiter", "Control peaks"),
+    ("normalize", "Normalize", "Even out perceived loudness"),
+    ("duck", "Ducking", "Lower this clip underneath dialogue"),
+];
+fn choose_lut(store: &Store) -> Option<String> {
+    FileDialog::new()
+        .set_title("Choose a 3D LUT")
+        .add_filter("3D LUT (.cube)", &["cube"])
+        .pick_file()
+        .map(|file| store.relative(&file))
+}
+fn effect_menu(
+    ui: &mut Ui,
+    title: &str,
+    options: &[(&'static str, &str, &str)],
+    choice: &mut Option<&'static str>,
+) {
+    label(ui, title);
+    for &(kind, name, detail) in options {
+        if ui
+            .selectable_label(false, name)
+            .on_hover_text(detail)
+            .clicked()
+        {
+            *choice = Some(kind);
+            ui.memory_mut(|m| m.close_popup());
+        }
+    }
+}
+impl Editor {
+    fn effect_controls(&mut self, ui: &mut Ui, c: &mut Clip, audio: bool, f: i64) -> Option<Value> {
+        let mut selected = None;
+        ComboBox::from_id_salt("effect-picker")
+            .selected_text("+ Add effect")
+            .width(ui.available_width())
+            .height(360.)
+            .show_ui(ui, |ui| {
+                if audio {
+                    effect_menu(ui, "AUDIO", AUDIO, &mut selected);
+                } else {
+                    effect_menu(ui, "COLOR", COLOR, &mut selected);
+                    ui.separator();
+                    effect_menu(ui, "PICTURE", PICTURE, &mut selected);
+                }
+            });
+        let mut opened = None;
+        if let Some(kind) = selected {
+            let file = if kind == "lut" {
+                choose_lut(self.store.as_ref().unwrap())
+            } else {
+                Some(String::new())
+            };
+            if let Some(file) = file {
+                opened = Some(c.effects.len());
+                c.effects.push(Effect {
+                    kind: kind.into(),
+                    file,
+                    ..Default::default()
+                });
+            }
+        }
+        if c.effects.is_empty() {
+            ui.small("No effects applied");
         } else {
-            &[
-                "grade",
-                "curves",
-                "lut",
-                "blur",
-                "sharpen",
-                "vignette",
-                "stabilize",
-            ]
-        };
-        ui.horizontal_wrapped(|ui| {
-            for &kind in effects {
-                if ui.button(format!("+ {kind}")).clicked() {
-                    let mut e = Effect {
-                        kind: kind.into(),
-                        ..Default::default()
+            ui.small("Effects run from top to bottom.");
+            self.key_easing(ui);
+        }
+        let store = self.store.as_ref().unwrap();
+        let mut action = None;
+        let count = c.effects.len();
+        for (i, e) in c.effects.iter_mut().enumerate() {
+            Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.push_id(i, |ui| {
+                    let name = COLOR
+                        .iter()
+                        .chain(PICTURE)
+                        .chain(AUDIO)
+                        .find(|(kind, _, _)| *kind == e.kind)
+                        .map_or(e.kind.as_str(), |(_, name, _)| *name);
+                    let caption = if e.off {
+                        format!("{name} · Bypassed")
+                    } else {
+                        name.to_owned()
                     };
-                    if kind == "lut" {
-                        let Some(path) =
-                            FileDialog::new().add_filter("Cube", &["cube"]).pick_file()
-                        else {
-                            continue;
-                        };
-                        e.file = self.store.as_ref().unwrap().relative(&path)
-                    }
-                    c.effects.push(e)
+                    CollapsingHeader::new(RichText::new(caption).strong())
+                        .id_salt("effect")
+                        .default_open(i == count - 1)
+                        .open((opened == Some(i)).then_some(true))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let mut enabled = !e.off;
+                                ui.checkbox(&mut enabled, "Enabled");
+                                e.off = !enabled;
+                                for (available, step, icon, help) in [
+                                    (i > 0, -1, "↑", "Move earlier"),
+                                    (i + 1 < count, 1, "↓", "Move later"),
+                                    (true, 0, "×", "Remove effect"),
+                                ] {
+                                    if ui
+                                        .add_enabled(available, Button::new(icon))
+                                        .on_hover_text(help)
+                                        .clicked()
+                                    {
+                                        action = Some((i, step));
+                                    }
+                                }
+                            });
+                            if e.kind == "lut" {
+                                let file = PathBuf::from(&e.file);
+                                let name = file
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("No LUT selected");
+                                ui.add(Label::new(name).truncate())
+                                    .on_hover_text(e.file.as_str());
+                                if !e.file.is_empty() && !store.resolve(&e.file).is_file() {
+                                    ui.colored_label(CORAL, "LUT file is missing");
+                                }
+                                if ui.button("Replace LUT…").clicked() {
+                                    if let Some(file) = choose_lut(store) {
+                                        e.file = file;
+                                    }
+                                }
+                            }
+                            effect_settings(ui, e, f, &self.ease, &mut self.keys);
+                        });
+                });
+            });
+        }
+        if let Some((i, step)) = action {
+            if step == 0 {
+                c.effects.remove(i);
+            } else {
+                c.effects.swap(i, i.saturating_add_signed(step));
+            }
+        }
+        ui.separator();
+        let mut op = None;
+        ui.collapsing("Effect presets", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.preset)
+                        .hint_text("Preset name")
+                        .desired_width(120.),
+                );
+                let name = self.preset.trim();
+                if ui
+                    .add_enabled(
+                        !name.is_empty() && !c.effects.is_empty(),
+                        Button::new("Save stack"),
+                    )
+                    .clicked()
+                {
+                    let mut presets = self.p.presets.clone();
+                    presets.insert(name.into(), c.effects.clone());
+                    op = Some(json!({"op":"presets","value":presets}));
+                }
+            });
+            for (name, effects) in &self.p.presets {
+                if ui
+                    .button(name)
+                    .on_hover_text("Replace the effect stack with this preset")
+                    .clicked()
+                {
+                    c.effects.clone_from(effects);
                 }
             }
         });
-        let mut action = None;
-        for (i, e) in c.effects.iter_mut().enumerate() {
-            ui.push_id(i, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(&e.kind);
-                    ui.checkbox(&mut e.off, "Off");
-                    for (a, s) in [(-1, "↑"), (1, "↓"), (0, "×")] {
-                        if ui.button(s).clicked() {
-                            action = Some((i, a))
-                        }
-                    }
-                });
-                if e.kind == "grade" {
-                    wheels(ui, e);
-                }
-                let fields: Vec<(&str, f64)> = match e.kind.as_str() {
-                    "grade" => vec![
-                        ("exposure", 0.),
+        op
+    }
+}
+fn effect_settings(ui: &mut Ui, e: &mut Effect, f: i64, ease: &str, copy: &mut Vec<Key>) {
+    if e.kind == "grade" {
+        ui.collapsing("Color wheels", |ui| wheels(ui, e, f, ease));
+    }
+    let mut fields = |ui: &mut Ui, controls: &[(&str, f64)]| {
+        for &(key, default) in controls {
+            prop(ui, &mut e.params, &mut e.keys, key, default, f, ease, copy);
+        }
+    };
+    match e.kind.as_str() {
+        "grade" => {
+            fields(
+                ui,
+                &[
+                    ("exposure", 0.),
+                    ("contrast", 1.),
+                    ("saturation", 1.),
+                    ("temperature", 0.),
+                    ("tint", 0.),
+                ],
+            );
+            ui.collapsing("Tone", |ui| {
+                fields(
+                    ui,
+                    &[
                         ("brightness", 0.),
-                        ("contrast", 1.),
-                        ("temperature", 0.),
-                        ("tint", 0.),
                         ("highlights", 0.),
                         ("shadows", 0.),
                         ("whites", 0.),
                         ("blacks", 0.),
-                        ("saturation", 1.),
-                        ("vibrance", 0.),
                         ("lift", 0.),
                         ("gamma", 1.),
                         ("gain", 0.),
-                        ("hue", 0.),
-                        ("rs", 0.),
-                        ("gs", 0.),
-                        ("bs", 0.),
-                        ("rm", 0.),
-                        ("gm", 0.),
-                        ("bm", 0.),
-                        ("rh", 0.),
-                        ("gh", 0.),
-                        ("bh", 0.),
                     ],
-                    "curves" => vec![
-                        ("r25", 0.25),
-                        ("r50", 0.5),
-                        ("r75", 0.75),
-                        ("g25", 0.25),
-                        ("g50", 0.5),
-                        ("g75", 0.75),
-                        ("b25", 0.25),
-                        ("b50", 0.5),
-                        ("b75", 0.75),
-                    ],
-                    "eq" => vec![("hz", 1000.), ("amount", 0.)],
-                    "sharpen" | "lut" => vec![("amount", 1.)],
-                    "blur" => vec![("amount", 2.)],
-                    "vignette" => vec![("amount", 0.5)],
-                    _ => vec![],
-                };
-                for (k, d) in fields {
-                    prop(
-                        ui,
-                        &mut e.params,
-                        &mut e.keys,
-                        k,
-                        d,
-                        f,
-                        &self.ease,
-                        &mut self.keys,
-                    )
-                }
+                )
             });
-        }
-        if let Some((i, a)) = action {
-            if a == 0 {
-                c.effects.remove(i);
-            } else {
-                let j = i as i32 + a;
-                if j >= 0 && (j as usize) < c.effects.len() {
-                    c.effects.swap(i, j as usize)
-                }
+            ui.collapsing("Color", |ui| fields(ui, &[("vibrance", 0.), ("hue", 0.)]));
+            for (heading, rgb) in [
+                ("Shadows RGB", ["rs", "gs", "bs"]),
+                ("Midtones RGB", ["rm", "gm", "bm"]),
+                ("Highlights RGB", ["rh", "gh", "bh"]),
+            ] {
+                ui.collapsing(heading, |ui| fields(ui, &rgb.map(|key| (key, 0.))));
             }
         }
-        let mut ops = vec![];
-        ui.collapsing("Presets", |ui| {
-            ui.text_edit_singleline(&mut self.preset);
-            if ui.button("Save effects").clicked() {
-                let mut presets = self.p.presets.clone();
-                presets.insert(self.preset.clone(), c.effects.clone());
-                ops.push(json!({"op":"presets","value":presets}))
+        "curves" => {
+            for (channel, controls) in [
+                ("Red", [("r25", 0.25), ("r50", 0.5), ("r75", 0.75)]),
+                ("Green", [("g25", 0.25), ("g50", 0.5), ("g75", 0.75)]),
+                ("Blue", [("b25", 0.25), ("b50", 0.5), ("b75", 0.75)]),
+            ] {
+                ui.collapsing(channel, |ui| fields(ui, &controls));
             }
-            for (k, v) in &self.p.presets {
-                if ui.button(k).clicked() {
-                    c.effects = v.clone()
-                }
-            }
-        });
-        if json!(c) != json!(orig) {
-            if c.speed != orig.speed && c.speed != 0. && orig.speed != 0. {
-                c.len = (orig.len as f64 * orig.speed.abs() / c.speed.abs())
-                    .round()
-                    .max(1.) as i64
-            }
-            if self.linked
-                && !self.isolated
-                && !c.link.is_empty()
-                && (c.start, c.len, c.source, c.speed)
-                    != (orig.start, orig.len, orig.source, orig.speed)
-            {
-                for other in self
-                    .p
-                    .clips
-                    .iter()
-                    .filter(|x| x.id != c.id && x.link == c.link)
-                {
-                    ops.push(json!({"op":"clip","id":other.id,"value":{"start":other.start+c.start-orig.start,"len":other.len+c.len-orig.len,"source":other.source+c.source-orig.source,"speed":if c.speed==orig.speed{other.speed}else{c.speed}}}))
-                }
-            }
-            let mut value = json!(c);
-            value.as_object_mut().unwrap().remove("id");
-            ops.push(json!({"op":"clip","id":c.id,"value":value}));
         }
-        if !ops.is_empty() {
-            self.change("apply", ops)
-        }
-        self.track_controls(ui)
+        "eq" => fields(ui, &[("hz", 1000.), ("amount", 0.)]),
+        "lut" | "sharpen" => fields(ui, &[("amount", 1.)]),
+        "blur" => fields(ui, &[("amount", 2.)]),
+        "vignette" => fields(ui, &[("amount", 0.5)]),
+        _ => {}
     }
 }
-
 fn limit(v: Vec2) -> Vec2 {
     v / v.length().max(1.)
 }
-fn wheels(ui: &mut Ui, e: &mut Effect) {
+fn wheels(ui: &mut Ui, e: &mut Effect, frame: i64, ease: &str) {
     ui.horizontal_wrapped(|ui| {
         for (suffix, name) in [("s", "Shadows"), ("m", "Midtones"), ("h", "Lights")] {
             ui.vertical(|ui| {
@@ -480,20 +769,39 @@ fn wheels(ui: &mut Ui, e: &mut Effect) {
                 if let Some(pointer) = res.interact_pointer_pos() {
                     let delta = limit((pointer - center) / radius);
                     for (i, k) in keys.iter().enumerate() {
-                        e.params.insert(
-                            k.clone(),
-                            if res.double_clicked() {
-                                0.
-                            } else {
-                                delta.dot(axis(i)) as f64 * 0.5
-                            },
-                        );
+                        let value = if res.double_clicked() {
+                            0.
+                        } else {
+                            delta.dot(axis(i)) as f64 * 0.5
+                        };
+                        if let Some(list) = e.keys.get_mut(k).filter(|list| !list.is_empty()) {
+                            match list.binary_search_by_key(&frame, |key| key.frame) {
+                                Ok(i) => list[i].value = value,
+                                Err(i) => list.insert(
+                                    i,
+                                    Key {
+                                        frame,
+                                        value,
+                                        ease: ease.into(),
+                                    },
+                                ),
+                            }
+                        } else {
+                            e.params.insert(k.clone(), value);
+                        }
                     }
                 }
                 let delta = keys
                     .iter()
                     .enumerate()
-                    .map(|(i, k)| axis(i) * e.params.get(k).copied().unwrap_or(0.) as f32)
+                    .map(|(i, k)| {
+                        axis(i)
+                            * sample(
+                                e.keys.get(k).map_or(&[], Vec::as_slice),
+                                frame as f64,
+                                e.params.get(k).copied().unwrap_or(0.),
+                            ) as f32
+                    })
                     .fold(Vec2::ZERO, |a, b| a + b);
                 ui.painter().circle_stroke(
                     center + limit(delta / 0.75) * radius,

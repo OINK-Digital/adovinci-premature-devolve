@@ -16,10 +16,38 @@ pub struct Queue {
     pub played: usize,
     pub peak: f32,
     pub paused: bool,
+    fraction: u32,
+}
+impl Queue {
+    // Device callbacks request frames at their own rate. The transport clock
+    // counts consumed stereo pairs at the timeline's fixed 48 kHz mix rate.
+    pub(crate) fn fill(&mut self, data: &mut [f32], channels: usize, rate: u32) {
+        if self.paused {
+            return;
+        }
+        self.peak *= 0.9;
+        for frame in data.chunks_exact_mut(channels) {
+            if self.pcm.len() < 2 {
+                break;
+            }
+            for (i, v) in frame.iter_mut().take(2).enumerate() {
+                *v = self.pcm[i];
+                self.peak = self.peak.max(v.abs());
+            }
+            self.fraction += 48000;
+            while self.fraction >= rate && self.pcm.len() >= 2 {
+                self.fraction -= rate;
+                self.pcm.pop_front();
+                self.pcm.pop_front();
+                self.played += 1;
+            }
+        }
+    }
 }
 pub struct Speaker {
     pub queue: Arc<Mutex<Queue>>,
-    _stream: Stream,
+    _stream: Option<Stream>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Speaker {
     pub fn open() -> Result<Self> {
@@ -32,38 +60,22 @@ impl Speaker {
         let rate = cfg.sample_rate.0;
         let queue = Arc::new(Mutex::new(Queue::default()));
         let q = queue.clone();
-        let mut fraction = 0u32;
-        let mut fill = move |data: &mut [f32]| {
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = failed.clone();
+        let on_error = move |e| {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            eprintln!("{e}");
+        };
+        let fill = move |data: &mut [f32]| {
             data.fill(0.);
-            let Ok(mut state) = q.try_lock() else { return };
-            if state.paused {
-                return;
-            }
-            state.peak *= 0.9;
-            for frame in data.chunks_exact_mut(channels) {
-                if state.pcm.len() < 2 {
-                    break;
-                }
-                for (i, v) in frame.iter_mut().take(2).enumerate() {
-                    *v = state.pcm[i];
-                    state.peak = state.peak.max(v.abs())
-                }
-                fraction += 48000;
-                while fraction >= rate && state.pcm.len() >= 2 {
-                    fraction -= rate;
-                    state.pcm.pop_front();
-                    state.pcm.pop_front();
-                    state.played += 1
-                }
+            if let Ok(mut state) = q.try_lock() {
+                state.fill(data, channels, rate);
             }
         };
         let stream = match config.sample_format() {
-            SampleFormat::F32 => device.build_output_stream(
-                &cfg,
-                move |b: &mut [f32], _| fill(b),
-                |e| eprintln!("{e}"),
-                None,
-            )?,
+            SampleFormat::F32 => {
+                device.build_output_stream(&cfg, move |b: &mut [f32], _| fill(b), on_error, None)?
+            }
             SampleFormat::I16 => {
                 let mut tmp = vec![];
                 device.build_output_stream(
@@ -75,7 +87,7 @@ impl Speaker {
                             *v = (*x * 32767.) as i16
                         }
                     },
-                    |e| eprintln!("{e}"),
+                    on_error,
                     None,
                 )?
             }
@@ -84,8 +96,20 @@ impl Speaker {
         stream.play()?;
         Ok(Self {
             queue,
-            _stream: stream,
+            _stream: Some(stream),
+            failed,
         })
+    }
+    pub fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(test)]
+    pub fn simulated() -> Self {
+        Self {
+            queue: Default::default(),
+            _stream: None,
+            failed: Default::default(),
+        }
     }
     pub fn clear(&self) {
         *self.queue.lock().unwrap() = Queue::default()
@@ -192,5 +216,28 @@ impl Recorder {
             bail!("{e}")
         }
         self.path.take().context("no path")
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn device_rate_changes_preserve_the_mix_clock() {
+        for rate in [44100usize, 48000, 96000] {
+            let mut q = Queue::default();
+            q.pcm.extend(vec![0.25; 9600]);
+            q.paused = true;
+            let mut samples = vec![0.; rate / 5];
+            q.fill(&mut samples, 2, rate as u32);
+            assert_eq!(q.played, 0);
+            assert!(samples.iter().all(|v| *v == 0.));
+            q.paused = false;
+            q.fill(&mut samples, 2, rate as u32);
+            assert_eq!(q.played, 4800);
+            assert!(q.pcm.is_empty());
+            assert!(samples.iter().all(|v| *v == 0.25));
+        }
     }
 }
