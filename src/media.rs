@@ -8,14 +8,15 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
         && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
         && v["fingerprint"] == hash
         && v["original"] == m.fingerprint
+        && v["analysis_version"] == 2
+        && (m.width == 0 || crate::board::complete(&dir, &v))
     {
         if m.audio && !dir.join("wave400.bin").is_file() {
             waveform(s, m, cancel)?;
         }
         return Ok(v);
     }
-    let mut result =
-        json!({"fingerprint":hash,"original":m.fingerprint,"source":m.id,"inferred":{}});
+    let mut result = json!({"analysis_version":2,"fingerprint":hash,"original":m.fingerprint,"source":m.id,"inferred":{}});
     let mut video_scan = None;
     if m.width > 0 {
         let mut c = ff();
@@ -49,20 +50,30 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
             }
         }
         result["inferred"]["rgb"] = json!(avg);
+        let mut board = crate::board::Board::new(&dir, &hash, img.width(), img.height());
+        let mut colour = vec![];
         if !m.still {
             let mut reader = crate::segments::Scan::new(s, m, true, cancel)?;
-            let mut buf = [0u8; 576];
-            let mut prev = buf;
+            let mut pixels = vec![0u8; crate::board::BYTES];
+            let mut prev = [0u8; 576];
             let mut scenes = vec![];
             let mut motion = vec![];
             let mut n = 0;
             loop {
-                match reader.read_exact(&mut buf) {
+                match reader.read_exact(&mut pixels) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                     Err(e) => return Err(e.into()),
                 }
                 cancel.checkpoint()?;
+                let img = image::RgbImage::from_raw(256, 144, pixels).unwrap();
+                let mut buf = [0u8; 576];
+                for (i, v) in buf.iter_mut().enumerate() {
+                    let [r, g, b] = img
+                        .get_pixel((i % 32 * 8 + 4) as u32, (i / 32 * 8 + 4) as u32)
+                        .0;
+                    *v = ((54 * r as u32 + 183 * g as u32 + 19 * b as u32) / 256) as u8;
+                }
                 let diff = buf
                     .iter()
                     .zip(prev)
@@ -72,14 +83,36 @@ pub fn analyze(s: &Store, m: &Media, cancel: &Cancel) -> Result<Value> {
                 if n == 0 || diff > 38 {
                     scenes.push(n as f64 / 2.)
                 }
-                motion.push(diff);
+                if let Some(sample) = board.add(n, diff > 38, &img)? {
+                    colour.push(sample);
+                }
+                pixels = img.into_raw();
+                motion.push(if n == 0 { 0 } else { diff });
                 prev = buf;
                 n += 1
             }
             video_scan = Some(reader);
             result["inferred"]["scenes"] = json!(scenes);
+            result["inferred"]["activity"] = crate::signals::activity(&motion, m.duration);
             result["inferred"]["motion_2hz"] = json!(motion);
         }
+        if colour.is_empty() {
+            let mut tile = image::RgbImage::new(256, 144);
+            let scaled = image::DynamicImage::ImageRgb8(img)
+                .thumbnail(256, 144)
+                .into_rgb8();
+            image::imageops::replace(
+                &mut tile,
+                &scaled,
+                ((256 - scaled.width()) / 2).into(),
+                ((144 - scaled.height()) / 2).into(),
+            );
+            if let Some(sample) = board.add(0, false, &tile)? {
+                colour.push(sample);
+            }
+        }
+        result["storyboard"] = board.finish()?;
+        result["inferred"]["colour"] = json!(colour);
     }
     if m.audio {
         let audio = scan_audio(s, m, cancel, &mut result)?;
@@ -108,6 +141,7 @@ fn scan_audio<'a>(
     fs::create_dir_all(&dir)?;
     let mut reader = crate::segments::Scan::new(s, m, false, cancel)?;
     let mut buf = [0u8; 800];
+    let mut power = vec![];
     let mut peaks = vec![];
     let mut detail = vec![];
     let mut beats = vec![];
@@ -140,12 +174,14 @@ fn scan_audio<'a>(
             detail.extend([(neg / 128).min(255) as u8, (pos / 128).min(255) as u8]);
         }
         cancel.checkpoint()?;
+        let before = sum;
         for pair in buf.chunks_exact(2) {
             let v = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.;
             sum += v * v;
             max = max.max(v.abs());
             samples += 1
         }
+        power.push((sum - before) / (buf.len() / 2).max(1) as f64);
         let peak = buf
             .chunks_exact(2)
             .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs() / 129)
@@ -180,6 +216,19 @@ fn scan_audio<'a>(
     result["waveform_20hz"] = json!(peaks);
     result["inferred"]["silence"] = json!(silence);
     result["inferred"]["onsets"] = json!(beats);
+    let db = |slice: &[f64]| {
+        10. * (slice.iter().sum::<f64>() / slice.len().max(1) as f64)
+            .max(1e-12)
+            .log10()
+    };
+    let energy = power.chunks(20).map(db).collect::<Vec<_>>();
+    let mut ordered = energy.clone();
+    ordered.sort_by(f64::total_cmp);
+    result["inferred"]["noise_floor_dbfs"] = json!(ordered.get(ordered.len() / 10));
+    result["inferred"]["energy_dbfs_1hz"] = json!(energy);
+    if m.width == 0 {
+        result["inferred"]["music"] = crate::signals::music(&detail, &energy);
+    }
 
     write(&dir.join("wave400.bin"), &detail, true)?;
     Ok(reader)
@@ -225,8 +274,10 @@ impl Control {
         self.paused.load(Ordering::Acquire)
     }
     pub fn set_progress(&self, fraction: f64) {
-        self.basis_points
-            .store((fraction * 10000.).clamp(0., 9999.) as u32, Ordering::Relaxed);
+        self.basis_points.store(
+            (fraction * 10000.).clamp(0., 9999.) as u32,
+            Ordering::Relaxed,
+        );
     }
     pub fn restored(&self) -> u32 {
         self.restored.load(Ordering::Relaxed)
@@ -249,8 +300,8 @@ impl Control {
 pub fn command(program: &str) -> Command {
     #[cfg(target_os = "macos")]
     let absolute = [
-        "/opt/homebrew/bin",
         "/opt/homebrew/opt/ffmpeg-full/bin",
+        "/opt/homebrew/bin",
         "/usr/local/bin",
     ]
     .iter()
@@ -886,14 +937,30 @@ pub(crate) fn clear_generated_proxies<'a>(
     if fs::canonicalize(&data)? != data_root {
         return Ok(0);
     }
-    let referenced: std::collections::HashSet<_> = p.media.iter()
-        .flat_map(|asset| [&asset.path, &asset.proxy, &asset.sphere, &asset.lens, &asset.lrv])
+    let referenced: std::collections::HashSet<_> = p
+        .media
+        .iter()
+        .flat_map(|asset| {
+            [
+                &asset.path,
+                &asset.proxy,
+                &asset.sphere,
+                &asset.lens,
+                &asset.lrv,
+            ]
+        })
         .chain(protected)
         .filter(|path| !path.is_empty())
         .filter_map(|path| fs::canonicalize(s.resolve(path)).ok())
         .collect();
     for id in ids {
-        ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)), "invalid media ID");
+        ensure!(
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            "invalid media ID"
+        );
         let dir = data.join(id);
         if !dir.is_dir() || fs::canonicalize(&dir)? != data_root.join(id) {
             continue;
@@ -912,7 +979,9 @@ pub(crate) fn clear_generated_proxies<'a>(
                 continue;
             }
             let canonical = fs::canonicalize(&file)?;
-            if canonical != data_root.join(id).join(file.file_name().unwrap()) || referenced.contains(&canonical) {
+            if canonical != data_root.join(id).join(file.file_name().unwrap())
+                || referenced.contains(&canonical)
+            {
                 continue;
             }
             if fs::read_to_string(&path)? != fingerprint(&file)? {

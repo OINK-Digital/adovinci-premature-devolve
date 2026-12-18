@@ -1,4 +1,8 @@
-# Windows preview workflow
+# Editing a video in AdoVinci
+
+For a video editing brief or a request about a specific `.ado` project, follow the [video editing skill](skills/adovinci-video-editing/SKILL.md). Use the installed application and its local API. A review-only request leaves the project and notes unchanged. See the [user walkthrough](docs/AGENT-GUIDE.md) for help preparing a brief.
+
+# Developing AdoVinci on Windows
 
 - The user works in the portable preview at `dist/AdoVinci/adovinci.exe`. Keep this launch path stable. No installer is in use.
 - For app updates, refresh that same preview executable and verify its hash against the compiled release before reporting delivery. Keep rollback copies outside the launch folder. Do not direct the user to dated copies or Cargo build folders.

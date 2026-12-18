@@ -82,6 +82,8 @@ impl Drop for Job {
 #[derive(Default)]
 struct Assets {
     textures: HashMap<String, TextureHandle>,
+    sheet: Option<(PathBuf, TextureHandle)>,
+    sheet_index: Option<(PathBuf, std::time::SystemTime, Vec<Value>, usize)>,
     waves: HashMap<String, timeline::Wave>,
     requested: std::collections::HashSet<String>,
     query: String,
@@ -141,6 +143,7 @@ pub struct Editor {
     paused: bool,
     dialog: String,
     codex_brief: String,
+    codex_review_only: bool,
     output: Output,
     last_target: f64,
     gpu_probe: Option<thread::JoinHandle<bool>>,
@@ -215,6 +218,7 @@ impl Editor {
             paused: false,
             dialog: String::new(),
             codex_brief: String::new(),
+            codex_review_only: false,
             output: export::defaults(false),
             last_target: 6.,
             gpu_probe: Some(thread::spawn(export::nvenc_available)),
@@ -274,6 +278,7 @@ impl Editor {
                 }
                 self.dialogue = Default::default();
                 self.codex_brief.clear();
+                self.codex_review_only = false;
                 self.drag = None;
                 self.box_select = None;
                 self.isolated = false;

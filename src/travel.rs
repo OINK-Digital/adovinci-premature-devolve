@@ -105,6 +105,18 @@ fn luts(
 }
 
 fn index_files(from: &Store, to: &Store, m: &Media, cancel: &Cancel) -> Result<()> {
+    let src_dir = media::cache(from, m);
+    if src_dir.is_dir() {
+        for entry in fs::read_dir(&src_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if entry.file_type()?.is_file() && text.starts_with("board-") && text.ends_with(".jpg")
+            {
+                copy_file(&entry.path(), &media::cache(to, m).join(&name), cancel)?;
+            }
+        }
+    }
     for name in ["thumb.jpg", "index.json", "transcript.json", "wave400.bin"] {
         let src = media::cache(from, m).join(name);
         if src.is_file() {

@@ -55,7 +55,26 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
         let (copy, restored) = s.recover(revision)?;
         return Ok(json!({"path":copy.0,"snapshot":restored,"revision":0}));
     }
-    let p = s.read()?;
+    let mut p = s.read()?;
+    p.register_refs();
+    let mut request = req.clone();
+    crate::editorial::resolve(&p, &mut request)?;
+    if matches!(
+        action,
+        "apply" | "validate" | "review" | "review_cuts" | "audit" | "measure"
+    ) && request.get("ops").is_some()
+    {
+        ensure!(request["revision"] == p.revision, "revision conflict");
+        let ops = request["ops"].as_array().context("ops must be a list")?;
+        request["ops"] = json!(crate::shortcuts::expand(
+            s,
+            &p,
+            ops,
+            cancel,
+            !matches!(action, "validate" | "audit") || req["measure"] == true
+        )?);
+    }
+    let req = &request;
     let id = req["id"].as_str().unwrap_or("");
     let rev = || req["revision"].as_u64().context("revision required");
     let path = || {
@@ -73,11 +92,16 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
         Ok(serde_json::from_slice(&fs::read(cache(s, m).join(file))?)?)
     };
     match action {
+        "briefing" | "memory" | "luts" | "import_lut" | "style" | "import_style" => {
+            crate::editorial::dispatch(s, &p, req)
+        }
+        "storyboard" | "frame" => crate::board::request(s, &p, req, cancel, progress),
+        "audit" | "review_cuts" => crate::cuts::request(s, &p, req, cancel, progress),
         "travel" => Ok(json!({"path":crate::travel::pack(s,rev()?,&path()?,cancel,progress)?})),
         "return" => Ok(
             json!({"revision":crate::travel::bring_back(s,rev()?,&path()?,cancel,progress)?.revision}),
         ),
-        "match_grade" => {
+        "match_grade" | "match_shots" => {
             let rgb = |id: &str| -> Result<[f64; 3]> {
                 let v: Value = serde_json::from_slice(
                     &fs::read(cache(s, p.asset(id)?).join("index.json"))
@@ -109,18 +133,36 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
                 .iter()
                 .filter(|c| c.end() > a && c.start < b && (id.is_empty() || c.id == id))
                 .collect();
+            if req["format"] == "compact" {
+                return crate::editorial::rows(
+                    req,
+                    &["id", "track", "ref", "start", "len", "source", "speed"],
+                    clips
+                        .iter()
+                        .skip(req["offset"].as_u64().unwrap_or(0) as usize)
+                        .take(req["limit"].as_u64().unwrap_or(u64::MAX) as usize)
+                        .map(|c| {
+                            let mut v = json!(c);
+                            v["ref"] = crate::editorial::short(&p, &c.media);
+                            v
+                        }),
+                );
+            }
             Ok(
                 json!({"revision":p.revision,"tracks":p.tracks,"markers":p.markers,"clips":clips,"presets":p.presets}),
             )
         }
+        "media" if req["format"] == "compact" => crate::editorial::media_rows(s, &p, req),
         "media" => {
+            let bin = crate::editorial::BinFilter::new(req)?;
             if !id.is_empty() {
+                ensure!(bin.matches(p.asset(id)?), "media outside selected bin");
                 return Ok(json!(p.asset(id)?));
             }
             let query = req["query"].as_str().unwrap_or("").to_lowercase();
             let mut items = vec![];
             for m in p.chronology()? {
-                if !m.matches(&query) {
+                if !bin.matches(m) || !m.matches(&query) {
                     continue;
                 }
                 let dir = cache(s, m);
@@ -128,12 +170,23 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
             }
             Ok(json!({"revision":p.revision,"items":items}))
         }
+        "audio_analysis" => crate::signals::audio(s, p.asset(id)?, req, cancel),
         "analysis" | "transcript" => {
             let mut v = get(if action == "analysis" {
                 "index.json"
             } else {
                 "transcript.json"
             })?;
+            if action == "transcript" && req["format"] == "compact" {
+                let cues = v["transcription"]
+                    .as_array()
+                    .context("transcript unavailable")?;
+                return crate::editorial::rows(req,&["from_ms","to_ms","text"],cues.iter()
+                    .filter(|c|c["offsets"]["to"].as_i64().unwrap_or(0)>req["from_ms"].as_i64().unwrap_or(-1)
+                     &&c["offsets"]["from"].as_i64().unwrap_or(0)<req["to_ms"].as_i64().unwrap_or(i64::MAX))
+                    .skip(req["offset"].as_u64().unwrap_or(0) as usize).take(req["limit"].as_u64().unwrap_or(40) as usize)
+                    .map(|c|json!({"from_ms":c["offsets"]["from"],"to_ms":c["offsets"]["to"],"text":c["text"],"words_ms":c["words_ms"],"quiet_cuts_ms":c["quiet_cuts_ms"],"mean_token_probability":c["mean_token_probability"]})));
+            }
             if let Some(ptr) = req["pointer"].as_str() {
                 v = v.pointer(ptr).context("missing JSON pointer")?.clone()
             }
@@ -144,7 +197,14 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
             }
             Ok(v)
         }
-        "analyze" => analyze(s, p.asset(id)?, cancel),
+        "analyze" => {
+            let result = analyze(s, p.asset(id)?, cancel)?;
+            if req["summary"] == true {
+                Ok(json!({"id":id,"indexed":true}))
+            } else {
+                Ok(result)
+            }
+        }
         "transcribe" => {
             let v = crate::speech::transcribe(s, p.asset(id)?, cancel, req["force"] == true)?;
             if req["summary"] == true {
@@ -240,6 +300,12 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
             } else {
                 p.clone()
             };
+            if action == "measure"
+                && let Some(ops) = req["ops"].as_array()
+            {
+                ensure!(id.is_empty(), "measure proposals on timeline only");
+                q = q.apply(ops)?;
+            }
             if let Some(view) = req.get("view") {
                 ensure!(!id.is_empty(), "view requires media id");
                 for c in &mut q.clips {

@@ -16,3 +16,16 @@ Thumbs.db
 *.ado.history/
 *.insv
 *.lrv
+node_modules/
+*.log
+*.pfx
+*.p12
+*.key
+*.pem
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.cube
+*.vlt
+*.ado.bak

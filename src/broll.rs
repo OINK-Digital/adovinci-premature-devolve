@@ -143,7 +143,7 @@ pub fn candidates(s: &Store, p: &Project, req: &Value) -> Result<Value> {
     let len = if let Some(v) = req.get("len") {
         v.as_i64().context("len must be frames")?
     } else {
-        (fps * 3.).round() as i64
+        (fps * req["duration"].as_f64().unwrap_or(3.)).round() as i64
     };
     ensure!(
         (1..=1_000_000_000).contains(&len),
@@ -164,15 +164,18 @@ pub fn candidates(s: &Store, p: &Project, req: &Value) -> Result<Value> {
             }
         }
     }
+    let bin = crate::editorial::BinFilter::new(req)?;
     let mut results = vec![];
     for m in p.chronology()? {
-        if m.width == 0
+        if !bin.matches(m)
+            || m.width == 0
             || m.rating < 0
             || req["exclude"].as_str() == Some(&m.id)
             || s.locate(m, true).is_err()
         {
             continue;
         }
+        let reference = crate::editorial::short(p, &m.id);
         let ranges = used.get(m.id.as_str()).cloned().unwrap_or_default();
         if m.still && !ranges.is_empty() {
             continue;
@@ -192,12 +195,21 @@ pub fn candidates(s: &Store, p: &Project, req: &Value) -> Result<Value> {
             });
         let indexed = index.is_some();
         let Analysis { scenes, motion_2hz } = index.unwrap_or_default().inferred;
+        let speech_filter = req["speech"].as_bool();
+        let transcript = if m.audio && (speech_filter.is_some() || !terms.is_empty()) {
+            speech::read_cues(s, m).ok()
+        } else {
+            None
+        };
+        if speech_filter.is_some() && m.audio && transcript.is_none() {
+            continue;
+        }
         let cues = if terms.is_empty() {
             vec![]
         } else {
-            speech::read_cues(s, m)
-                .unwrap_or_default()
-                .into_iter()
+            transcript
+                .iter()
+                .flatten()
                 .filter_map(|c| {
                     let rank = score(&c.text);
                     (rank > 0).then_some((rank, c))
@@ -247,6 +259,17 @@ pub fn candidates(s: &Store, p: &Project, req: &Value) -> Result<Value> {
                 (note.from_ms as f64 + note.to_ms as f64) / 2000.
             });
             let source = (center - need / 2.).clamp(from, (to - need).max(from));
+            if let Some(want) = speech_filter
+                && want
+                    != transcript.iter().flatten().any(|c| {
+                        intersection(
+                            (source, source + need),
+                            (c.from_ms as f64 / 1000., c.to_ms as f64 / 1000.),
+                        )
+                    })
+            {
+                continue;
+            }
             let best = best.filter(|(_, c)| {
                 intersection(
                     (source, source + need),
@@ -264,7 +287,7 @@ pub fn candidates(s: &Store, p: &Project, req: &Value) -> Result<Value> {
                 m.rating,
                 indexed,
             );
-            let item = json!({"media":m.id,"name":m.name,"source":source,"len":len,"available_seconds":[from,to],
+            let item = json!({"ref":reference,"bin":m.bin,"thumbnail":dir.join("thumb.jpg"),"media":m.id,"name":m.name,"source":source,"len":len,"available_seconds":[from,to],
                 "spherical":m.spherical,"audio":m.audio,"favourite":m.rating>0,"indexed":indexed,
                 "observation":seen.map(|(_,n)|n),"metadata_hits":info,"speech":best.map(|(_,c)|&c.text),"motion":motion});
             results.push((rank, item));
@@ -280,5 +303,12 @@ pub fn candidates(s: &Store, p: &Project, req: &Value) -> Result<Value> {
         .take(limit)
         .map(|(_, v)| v)
         .collect::<Vec<_>>();
+    if req["format"] == "compact" {
+        return crate::editorial::rows(
+            req,
+            &["ref", "bin", "source", "len", "motion"],
+            items.into_iter(),
+        );
+    }
     Ok(json!({"revision":p.revision,"total":total,"items":items}))
 }

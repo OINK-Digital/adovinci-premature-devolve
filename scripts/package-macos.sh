@@ -1,13 +1,23 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 for tool in cargo ffmpeg ffprobe codesign; do command -v "$tool" >/dev/null; done
 target=aarch64-apple-darwin
 cargo build --release --locked --target "$target"
 app=dist/AdoVinci.app
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/docs"
-cp docs/API.md "$app/Contents/Resources/docs/"
+if [[ -e "$app" ]]; then
+    echo "Move the previous $app out of dist before packaging to avoid including old files." >&2
+    exit 1
+fi
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/"{docs/images,scripts,skills/adovinci-video-editing/agents}
+cp skills/adovinci-video-editing/SKILL.md "$app/Contents/Resources/skills/adovinci-video-editing/"
+cp skills/adovinci-video-editing/agents/openai.yaml "$app/Contents/Resources/skills/adovinci-video-editing/agents/"
+cp docs/AGENT-GUIDE.md "$app/Contents/Resources/docs/"
+cp docs/images/{open-project,codex-button,editing-brief}.png "$app/Contents/Resources/docs/images/"
+cp LICENSE README.md "$app/Contents/Resources/"
+cp docs/{API,EDITORIAL,MACOS,STATUS,THIRD_PARTY,PLAN,brief}.md docs/WINDOWS-NOTICES.txt "$app/Contents/Resources/docs/"
+cp scripts/install-transcription-macos.sh "$app/Contents/Resources/scripts/"
 cp "target/$target/release/adovinci" "$app/Contents/MacOS/adovinci"
 cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

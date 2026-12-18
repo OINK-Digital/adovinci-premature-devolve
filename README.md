@@ -1,10 +1,34 @@
 # AdoVinci Premature Devolve
 
-Native offline Rust editor for Windows x64 and Apple Silicon. This is an early development build. Keep independent backups. [Roadmap](docs/PLAN.md) · [Brief](docs/brief.md) · [Agent API](docs/API.md) · [Limitations](docs/STATUS.md)
+AdoVinci is a desktop video editor for cutting footage, mixing sound and reframing 360° video. It can prepare smaller copies of your footage for smoother editing, transcribe dialogue locally and export from the originals. You can edit in the desktop app or automate edits through the [local JSON API](docs/API.md).
+
+**Early preview.** Keep independent backups of your footage and projects. Open only projects and media you trust. See [known limitations](docs/STATUS.md) before relying on it for a deadline.
+
+| Platform | Status |
+| --- | --- |
+| Windows x64 | Primary development platform. See the setup below. |
+| macOS on Apple Silicon | **Untested.** Compilation, launch and export are unverified. See the [Mac setup guide](docs/MACOS.md) for the experimental build and feature gaps. |
+| Intel Mac and Linux | No supported package. |
+
+## Getting started on Windows
+
+1. Install FFmpeg and FFprobe and add their folder to PATH. Use a build with libx264, libx265, drawtext, FreeType, v360 and zscale. Open a new PowerShell window and check that `ffmpeg -version` and `ffprobe -version` both work.
+2. Check [Releases](https://github.com/OINK-Digital/adovinci-premature-devolve/releases) for a Windows x64 ZIP. If available, extract it to a writable folder and launch `adovinci.exe`. Keep the accompanying files together.
+3. If there is no Windows package yet, follow the [source build instructions](#local-development-and-packaging). GitHub's **Download ZIP** contains source code only.
+
+**Want help editing?** Follow the [illustrated guide to your first editing brief](docs/AGENT-GUIDE.md). It shows where to type, why you copy the brief and how to ask for feedback without saving changes.
+
+## Licence and contributions
+
+You can use AdoVinci free of charge, including for paid editing and monetised videos. You can inspect the source and make private changes. The [source-available licence](LICENSE) prohibits resale, rebranding and unauthorised redistribution. Share the official link with others. [Third-party terms](docs/THIRD_PARTY.md) apply separately.
+
+Development is independently managed. We do not accept pull requests, issue reports or feature requests. There is no support commitment.
+
+[Editing guide](docs/EDITORIAL.md) · [Roadmap](docs/PLAN.md) · [Design brief](docs/brief.md)
 
 ## First edit
 
-Launch **dist/AdoVinci/adovinci.exe** on this PC. A console accompanies the desktop so the same executable can serve local JSON requests. Leave FFmpeg and FFprobe on PATH. No account or paid AI service is required.
+On Windows, a console accompanies the desktop so the same executable can serve local JSON requests. Leave FFmpeg and FFprobe on PATH. No account or paid AI service is required for basic editing.
 
 1. Create a project in its own folder. Choose resolution and frame rate under Project before adding clips. The default is 1080p30.
 2. Import files or folders using Media or drag them into the workspace. Select an item for metadata, bin, tags, analysis, proxies and clock correction. Double-click for source preview. Sequence returns to the timeline.
@@ -56,11 +80,17 @@ The audio display uses positive and negative peaks every 2.5 ms, with quiet deta
 
 Use Command for Ctrl on Mac. Editing text or opening a dialog suspends shortcuts.
 
-## Ask Codex for a draft
+## Local LUT library
 
-1. Open **Codex** in the header. Write the brief and click **Copy Codex brief**. Paste it into a Codex chat with access to this computer. The copied text includes the executable, project, API guide, playhead and active track. Copying alone sends nothing.
-2. Codex can prepare short MP4 windows, examine their picture and audio using available media tools, and save timecoded scene notes. A Codex session may process media remotely. Local editing and preview generation work offline. AdoVinci itself has no hosted model or automatic chat connection.
-3. Browse **Scene notes** in the source inspector. Search descriptions or tags in Media or the Dialogue cutaway picker. Codex can also review a proposed sequence before committing it. Review the final revision in AdoVinci and use Undo to reverse a batch.
+Select a video clip and open **+ Add 3D LUT** in the inspector. Search by name or folder, or browse for a separate Cube file. **Replace LUT…** changes the table in place. Selected tables are copied to the project by content hash. Supply your own tables. On Windows, keep the **LUTs** folder with the executable when moving the app. On macOS, the library lives in `~/Library/Application Support/AdoVinci/LUTs`.
+
+To add a collection, run `adovinci.exe install-luts "FOLDER"` and reopen the app. This indexes unpacked 3D Cube files and converts Panasonic 17-point VLT tables to Cube. Matching relative names update the library while existing project copies stay unchanged. Other entries remain available. The original folder is no longer required.
+
+## Work with an editing agent
+
+Click **Codex** between **Voiceover** and **Project**. Write your request, tick **Review only** for feedback and click **Copy Codex brief**. Paste the whole brief into an agent chat that can run local commands and access the project. [See the steps with screenshots](docs/AGENT-GUIDE.md).
+
+The button is labelled **Codex**, but the local API also works with other capable agents. For a reusable workflow, point the agent to the [editing skill](skills/adovinci-video-editing/SKILL.md). The [editorial guide](docs/EDITORIAL.md) covers footage searches, review and timeline edits.
 
 The project stores notes. Local review clips accumulate in `Project.ado.data/reviews` and can contain private media. Keep the rest of the data folder intact, especially voice recordings.
 
@@ -105,6 +135,6 @@ Install stable Rust via rustup. Supply FFmpeg and FFprobe with libx264, libx265,
 
 Windows needs MSVC C++ Build Tools and a Windows SDK. From PowerShell use `cargo run --locked` for development or `.\scripts\package-windows.ps1` for a local package.
 
-Apple Silicon needs Xcode command line tools, native arm64 Rust and FFmpeg. Install the target with `rustup target add aarch64-apple-darwin`. Run `bash scripts/package-macos.sh` from the repository root. The app recognises Homebrew tool paths. The script signs locally using an ad hoc signature.
+For the untested Apple Silicon target, follow the [macOS guide](docs/MACOS.md).
 
-Both scripts write to dist. External tools, licences, models and vendor binaries are separate. Public release requires a distribution review. Backend tests use `cargo test --lib --locked` and local FFmpeg.
+Both scripts write to dist. External tools, models and vendor binaries are separate. See the [distribution checklist](docs/THIRD_PARTY.md) before publishing binaries. Backend tests use `cargo test --lib --locked` and local FFmpeg.

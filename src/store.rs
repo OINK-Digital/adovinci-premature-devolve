@@ -225,7 +225,12 @@ impl Store {
                             .context("expected revision")?
                     }
                 };
-                self.snapshot(n)?
+                let mut restored = self.snapshot(n)?;
+                let mut registry = old.clone();
+                registry.register_refs();
+                restored.media_refs = registry.media_refs;
+                restored.register_refs();
+                restored
             }
             "apply" | "checkpoint" | "validate" => {
                 let p = old.apply(ops)?;

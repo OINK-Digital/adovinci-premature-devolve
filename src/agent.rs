@@ -46,6 +46,11 @@ impl Session {
                 matches!(
                     action,
                     "review"
+                        | "storyboard"
+                        | "review_cuts"
+                        | "audit"
+                        | "frame"
+                        | "audio_analysis"
                         | "render"
                         | "measure"
                         | "proxy"

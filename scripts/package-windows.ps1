@@ -6,11 +6,32 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 if ($LASTEXITCODE -ne 0) { throw "Rust compilation failed" }
 $dest = New-Item -ItemType Directory -Force -Path "dist\AdoVinci"
 Copy-Item -LiteralPath "target\x86_64-pc-windows-msvc\release\adovinci.exe" -Destination $dest.FullName
-Copy-Item -LiteralPath "README.md" -Destination $dest.FullName
-$docs = New-Item -ItemType Directory -Force -Path (Join-Path $dest.FullName 'docs')
-Copy-Item -Path 'docs/*.md' -Destination $docs.FullName
-$scripts = New-Item -ItemType Directory -Force -Path (Join-Path $dest.FullName 'scripts')
-Copy-Item -LiteralPath 'scripts/install-transcription.ps1' -Destination $scripts.FullName
-$files = @($scripts.FullName,(Join-Path $dest.FullName 'README.md'),(Join-Path $dest.FullName 'adovinci.exe'),$docs.FullName)
-Compress-Archive -Path $files -DestinationPath "dist\AdoVinci-windows-x64.zip" -Force
+$files = @(
+    'skills/adovinci-video-editing/SKILL.md', 'skills/adovinci-video-editing/agents/openai.yaml',
+    'docs/AGENT-GUIDE.md', 'docs/images/open-project.png', 'docs/images/codex-button.png',
+    'docs/images/editing-brief.png',
+    'README.md', 'LICENSE', 'docs/API.md', 'docs/EDITORIAL.md', 'docs/STATUS.md',
+    'docs/PLAN.md', 'docs/brief.md', 'docs/MACOS.md', 'docs/THIRD_PARTY.md',
+    'docs/WINDOWS-NOTICES.txt', 'scripts/install-transcription.ps1', 'scripts/install-graphics.ps1'
+)
+foreach ($file in $files) {
+    $path = Join-Path $dest.FullName $file
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+    Copy-Item -LiteralPath $file -Destination $path
+}
+# Never recursively archive a working preview. It can contain private files.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = Join-Path $dest.Parent.FullName 'AdoVinci-windows-x64.zip'
+$temp = "$zip.$([guid]::NewGuid()).tmp"
+$archive = [IO.Compression.ZipFile]::Open($temp, 'Create')
+try {
+    foreach ($file in @('adovinci.exe') + $files) {
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $archive, (Join-Path $dest.FullName $file), $file
+        ) | Out-Null
+    }
+} finally {
+    $archive.Dispose()
+}
+Move-Item -LiteralPath $temp -Destination $zip -Force
 Write-Output "$($dest.FullName)\adovinci.exe"

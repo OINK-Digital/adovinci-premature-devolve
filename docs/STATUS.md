@@ -1,4 +1,6 @@
-# Development build 0.1.0 · 14 December 2026
+# Development build 0.1.0
+
+**macOS is untested.** The [Apple Silicon guide](MACOS.md) lists build requirements and remaining checks. The evidence below records the Windows milestone of 14 December 2026. It does not verify later changes.
 
 This is a Windows development milestone. It does not establish all release criteria in the [brief](brief.md). The repository includes a cross-platform design and local packaging scripts. No frontend, interaction, visual, browser or upload tests were run.
 

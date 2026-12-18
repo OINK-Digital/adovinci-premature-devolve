@@ -495,7 +495,6 @@ const COLOR: &[(&str, &str, &str)] = &[
         "RGB curves",
         "Shape shadows, midtones and highlights by channel",
     ),
-    ("lut", "3D LUT", "Apply a look from a .cube file"),
 ];
 const PICTURE: &[(&str, &str, &str)] = &[
     ("blur", "Blur", "Soften picture detail"),
@@ -514,12 +513,63 @@ const AUDIO: &[(&str, &str, &str)] = &[
     ("normalize", "Normalize", "Even out perceived loudness"),
     ("duck", "Ducking", "Lower this clip underneath dialogue"),
 ];
-fn choose_lut(store: &Store) -> Option<String> {
-    FileDialog::new()
-        .set_title("Choose a 3D LUT")
-        .add_filter("3D LUT (.cube)", &["cube"])
-        .pick_file()
-        .map(|file| store.relative(&file))
+fn choose_lut(ui: &mut Ui, store: &Store, title: &str, current: &str) -> Option<String> {
+    let mut choice = None;
+    let id = ui.make_persistent_id(("lut-search", title));
+    ComboBox::from_id_salt(title)
+        .selected_text(title)
+        .width(ui.available_width())
+        .height(360.)
+        .show_ui(ui, |ui| {
+            if ui.button("Browse for a .cube file…").clicked() {
+                ui.memory_mut(|m| m.close_popup());
+                if let Some(path) = FileDialog::new()
+                    .set_title("Choose a 3D LUT")
+                    .add_filter("3D LUT (.cube)", &["cube"])
+                    .pick_file()
+                {
+                    choice = Some(adovinci::editorial::manage_lut(store, &path));
+                }
+            }
+            let library = match adovinci::luts::catalog() {
+                Ok(items) if items.is_empty() => return,
+                Ok(items) => items,
+                Err(err) => {
+                    ui.colored_label(CORAL, err.to_string());
+                    return;
+                }
+            };
+            let mut query = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+            if ui.add(TextEdit::singleline(&mut query).hint_text("Search LUTs…")
+                .desired_width(ui.available_width())).changed() {
+                ui.data_mut(|d| d.insert_temp(id, query.clone()));
+            }
+            let query = query.trim().to_lowercase();
+            let active = adovinci::luts::label(current);
+            let mut group = None;
+            for name in library.keys().filter(|n| n.to_lowercase().contains(&query)) {
+                let (folder, file) = name.rsplit_once('/').unwrap_or(("General", name));
+                if group != Some(folder) {
+                    ui.separator();
+                    ui.small(folder);
+                    group = Some(folder);
+                }
+                if ui.selectable_label(active == Some(name.as_str()), file).on_hover_text(name).clicked() {
+                    choice = Some(adovinci::luts::select(store, name));
+                    ui.memory_mut(|m| m.close_popup());
+                    ui.data_mut(|d| d.remove::<String>(id));
+                }
+            }
+            if group.is_none() {
+                ui.small("No matching LUTs");
+            }
+        });
+    choice?.map_err(|err| {
+        rfd::MessageDialog::new()
+            .set_title("Could not load LUT")
+            .set_description(err.to_string())
+            .show();
+    }).ok()
 }
 fn effect_menu(
     ui: &mut Ui,
@@ -556,20 +606,18 @@ impl Editor {
                 }
             });
         let mut opened = None;
-        if let Some(kind) = selected {
-            let file = if kind == "lut" {
-                choose_lut(self.store.as_ref().unwrap())
-            } else {
-                Some(String::new())
-            };
-            if let Some(file) = file {
-                opened = Some(c.effects.len());
-                c.effects.push(Effect {
-                    kind: kind.into(),
-                    file,
-                    ..Default::default()
-                });
-            }
+        let lut = if !audio {
+            choose_lut(ui, self.store.as_ref().unwrap(), "+ Add 3D LUT", "")
+        } else {
+            None
+        };
+        if let Some(kind) = selected.or(lut.as_ref().map(|_| "lut")) {
+            opened = Some(c.effects.len());
+            c.effects.push(Effect {
+                kind: kind.into(),
+                file: lut.unwrap_or_default(),
+                ..Default::default()
+            });
         }
         if c.effects.is_empty() {
             ui.small("No effects applied");
@@ -590,6 +638,10 @@ impl Editor {
                         .chain(AUDIO)
                         .find(|(kind, _, _)| *kind == e.kind)
                         .map_or(e.kind.as_str(), |(_, name, _)| *name);
+                    let name = if e.kind == "lut" {
+                        adovinci::luts::label(&e.file)
+                            .and_then(|n| n.rsplit('/').next()).unwrap_or("3D LUT")
+                    } else { name };
                     let caption = if e.off {
                         format!("{name} · Bypassed")
                     } else {
@@ -624,15 +676,13 @@ impl Editor {
                                     .file_name()
                                     .and_then(|name| name.to_str())
                                     .unwrap_or("No LUT selected");
-                                ui.add(Label::new(name).truncate())
+                                ui.add(Label::new(adovinci::luts::label(&e.file).unwrap_or(name)).truncate())
                                     .on_hover_text(e.file.as_str());
                                 if !e.file.is_empty() && !store.resolve(&e.file).is_file() {
                                     ui.colored_label(CORAL, "LUT file is missing");
                                 }
-                                if ui.button("Replace LUT…").clicked() {
-                                    if let Some(file) = choose_lut(store) {
-                                        e.file = file;
-                                    }
+                                if let Some(file) = choose_lut(ui, store, "Replace LUT…", &e.file) {
+                                    e.file = file;
                                 }
                             }
                             effect_settings(ui, e, f, &self.ease, &mut self.keys);

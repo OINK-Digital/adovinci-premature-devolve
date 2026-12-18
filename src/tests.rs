@@ -1408,3 +1408,121 @@ fn resume_proxy_and_scan_from_verified_parts() -> Result<()> {
     assert!(index["inferred"]["motion_2hz"].as_array().unwrap().len() >= 124);
     Ok(())
 }
+
+#[test]
+fn editorial_refs_survive_removal_and_abandoned_undo_branch() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("refs.ado"))?;
+    s.create()?;
+    let add = |id: &str| json!({"op":"add_media","value":{"id":id,"name":id,"width":100,"height":100,"duration":10.0}});
+    s.change(0, "apply", &[add("a"), add("b")])?;
+    s.change(
+        1,
+        "apply",
+        &[json!({"op":"remove_media","id":"a"}), add("c")],
+    )?;
+    s.change(2, "undo", &[])?;
+    s.change(3, "apply", &[add("d")])?;
+    let rows = api::call(
+        &s,
+        &json!({"action":"media","format":"compact","fields":["ref","id"]}),
+        &Cancel::default(),
+        |_| {},
+    )?;
+    assert_eq!(rows, json!([[1, "a"], [2, "b"], [4, "d"]]));
+    assert!(
+        api::call(
+            &s,
+            &json!({"action":"media","id":3}),
+            &Cancel::default(),
+            |_| {}
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn proposed_overlay_and_linked_edit_share_timing_and_one_undo() -> Result<()> {
+    let tmp = tempdir()?;
+    let s = Store::new(tmp.path().join("cut.ado"))?;
+    s.create()?;
+    s.change(0,"apply",&[json!({"op":"add_media","value":{"id":"m","width":640,"height":360,"audio":true,"duration":15.0}})])?;
+    let mut req = json!({"action":"audit","revision":1,"ops":[
+        {"op":"append_av","media":1,"in":1.25,"out":6.25,"id":"picture","audio_id":"voice","audio_fades":3},
+        {"op":"cover","target":"picture","media":1,"id":"cutaway","offset_seconds":2,"end":"target_end","in":8},
+        {"op":"note","id":"review","value":"keep the pause"}
+    ]});
+    let call = |v: &serde_json::Value| api::call(&s, v, &Cancel::default(), |_| {});
+    let report = call(&req)?;
+    assert_eq!(report["applied"], false);
+    assert!(s.read()?.clips.is_empty());
+    req["action"] = json!("apply");
+    call(&req)?;
+    let p = s.read()?;
+    let a = &p.clips[p.index("voice")?];
+    let v = &p.clips[p.index("picture")?];
+    let b = &p.clips[p.index("cutaway")?];
+    assert!(!a.link.is_empty() && a.link == v.link && a.source == v.source && a.len == v.len);
+    assert_eq!((a.fade, v.fade, b.start, b.end()), (3, 0, 60, 150));
+    assert!(call(&req).is_err());
+    let old = s.change(2, "undo", &[])?;
+    assert!(old.clips.is_empty() && old.notes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn editorial_bins_preserve_paths_and_scope_source_queries() -> Result<()> {
+    let tmp = tempdir()?;
+    let store = Store::new(tmp.path().join("story.ado"))?;
+    store.create()?;
+    let mut ops = vec![];
+    for (i, bin) in ["B-Roll", "B-Roll/Ceiling", "B-Roll Archive", ""]
+        .iter()
+        .enumerate()
+    {
+        let id = format!("m{i}");
+        let m = Media {
+            id: id.clone(),
+            name: id.clone(),
+            bin: bin.to_string(),
+            duration: 10.,
+            audio: true,
+            width: 640,
+            height: 360,
+            ..Default::default()
+        };
+        let dir = cache(&store, &m);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("transcript.json"),
+            json!({"fingerprint":"","original":"","transcription":[
+            {"text":id,"offsets":{"from":0,"to":2000}}]})
+            .to_string(),
+        )?;
+        ops.push(json!({"op":"add_media","value":m}));
+    }
+    store.change(0, "apply", &ops)?;
+    let call = |req| api::call(&store, &req, &Cancel::default(), |_| {});
+    let brief = call(json!({"action":"briefing","format":"compact"}))?;
+    assert_eq!(
+        brief["bins"][2],
+        json!(["B-Roll Archive", 1, 0, 0, 10, 2, 0])
+    );
+    assert_eq!(
+        call(json!({"action":"media","format":"compact","bin":"B-Roll","fields":["ref","bin"]}))?,
+        json!([[1, "B-Roll"], [2, "B-Roll/Ceiling"]])
+    );
+    assert_eq!(
+        call(json!({"action":"media","format":"compact","bin":"","fields":["ref"]}))?,
+        json!([[4]])
+    );
+    assert_eq!(
+        call(
+            json!({"action":"dialogue","scope":"source","format":"compact","bin":"B-Roll","exact_bin":true,"fields":["ref","text"]})
+        )?,
+        json!([[1, "m0"]])
+    );
+    assert!(call(json!({"action":"dialogue","bin":"B-Roll","gap_frames":30})).is_err());
+    Ok(())
+}

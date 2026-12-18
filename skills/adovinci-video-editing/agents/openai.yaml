@@ -1,0 +1,4 @@
+interface:
+  display_name: "AdoVinci Video Editing"
+  short_description: "Review footage and edit AdoVinci projects"
+  default_prompt: "Use $adovinci-video-editing to review my AdoVinci sequence and suggest cuts without saving changes."

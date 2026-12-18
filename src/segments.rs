@@ -197,7 +197,7 @@ impl<'a> Scan<'a> {
         let path = s.locate(m, true)?;
         let parts = Parts::new(
             &cache(s, m),
-            &format!("scan1-{}-{video}-{}", fingerprint(&path)?, m.duration),
+            &format!("scan2-{}-{video}-{}", fingerprint(&path)?, m.duration),
         )?;
         Ok(Self {
             parts,
@@ -227,7 +227,7 @@ impl<'a> Scan<'a> {
                 c.args([
                     "-an",
                     "-vf",
-                    "fps=2,scale=32:18,format=gray",
+                    "fps=2,scale=256:144:force_original_aspect_ratio=decrease,pad=256:144:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgb24",
                     "-f",
                     "rawvideo",
                 ]);

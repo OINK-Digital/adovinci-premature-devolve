@@ -33,11 +33,12 @@ pub fn plan(s: &Store, p: &Project, req: &Value) -> Result<Value> {
         p.asset(id)?;
     }
     let fps = p.settings.fps;
+    let bin = crate::editorial::BinFilter::new(req)?;
     let mut windows = vec![];
     let mut total = 0i64;
     let mut offline = vec![];
     for m in p.chronology()? {
-        if !id.is_empty() && m.id != id || id.is_empty() && m.rating < 0 {
+        if !bin.matches(m) || !id.is_empty() && m.id != id || id.is_empty() && m.rating < 0 {
             continue;
         }
         let duration = (m.duration * 1000.).ceil() as i64;
@@ -185,20 +186,31 @@ pub fn prepare(
     let key = json!({"version":1,"options":options,"fps":fps,"sources":sources,"view":req.get("view"),"id":id});
     let dir = s.data().join("reviews");
     fs::create_dir_all(&dir)?;
-    // Timeline previews may depend on external LUTs, fonts and unsaved proposals.
-    // Reuse only immutable source windows with identical framing and input bytes.
-    let token = if id.is_empty() || req["fresh"] == true {
-        uid()
+    let (path, reused) = if id.is_empty() {
+        crate::cuts::window(
+            s,
+            &q,
+            options.clone(),
+            &dir,
+            req["fresh"] == true,
+            cancel,
+            progress,
+        )?
     } else {
-        blake3::hash(&serde_json::to_vec(&key)?)
-            .to_hex()
-            .to_string()
+        let token = if req["fresh"] == true {
+            uid()
+        } else {
+            blake3::hash(&serde_json::to_vec(&key)?)
+                .to_hex()
+                .to_string()
+        };
+        let path = dir.join(format!("{token}.mp4"));
+        let reused = path.is_file();
+        if !reused {
+            export(s, &q, options.clone(), &path, cancel, progress)?;
+        }
+        (path, reused)
     };
-    let path = dir.join(format!("{token}.mp4"));
-    let reused = path.is_file();
-    if !reused {
-        export(s, &q, options.clone(), &path, cancel, progress)?;
-    }
     let lines = speech::query(s, &q, &json!({"start":start,"end":end,"limit":80}))?;
     Ok(
         json!({"path":path,"revision":p.revision,"proposed":proposed,"cached":reused,"id":id,"start":start,"end":end,"timeline_end":q.end(),"project_fps":fps,"preview_fps":options.fps,"time_origin_seconds":start as f64/fps,"sources":sources,"contributors":contributors,"dialogue":lines["cues"],"total_lines":lines["total"]}),

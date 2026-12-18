@@ -58,8 +58,17 @@ struct WordList {
 }
 #[derive(Deserialize)]
 struct Segment {
+    #[serde(default)]
+    tokens: Vec<Token>,
     offsets: Offsets,
     text: String,
+}
+#[derive(Deserialize)]
+struct Token {
+    text: String,
+    #[serde(default)]
+    offsets: Option<Offsets>,
+    p: Option<f64>,
 }
 #[derive(Deserialize)]
 struct Offsets {
@@ -75,7 +84,32 @@ fn merge_chunk(out: &mut Vec<Value>, part: WordList, start: i64, end: i64) {
         if text.is_empty() || from >= to {
             continue;
         }
-        out.push(json!({"offsets":{"from":from,"to":to},"timestamps":{"from":timestamp(from),"to":timestamp(to)},"text":text}));
+        let mut words: Vec<(String, i64, i64)> = vec![];
+        let mut probabilities = vec![];
+        for token in segment.tokens {
+            let Some(t) = token.offsets else { continue };
+            let piece = token.text.trim();
+            if piece.is_empty() || piece.starts_with("[_") || t.from < 0 || t.to < t.from {
+                continue;
+            }
+            let a = start.saturating_add(t.from).clamp(from, to);
+            let b = start.saturating_add(t.to).clamp(from, to);
+            if !token.text.starts_with(char::is_whitespace)
+                && let Some(last) = words.last_mut()
+            {
+                last.0.push_str(piece);
+                last.2 = last.2.max(b);
+            } else {
+                words.push((piece.into(), a, b))
+            }
+            if let Some(prob) = token.p {
+                probabilities.push(prob);
+            }
+        }
+        words.retain(|(_, a, b)| *a < *b);
+        let confidence = (!probabilities.is_empty())
+            .then(|| probabilities.iter().sum::<f64>() / probabilities.len() as f64);
+        out.push(json!({"words_ms":words,"mean_token_probability":confidence,"offsets":{"from":from,"to":to},"timestamps":{"from":timestamp(from),"to":timestamp(to)},"text":text}));
     }
 }
 fn split_at(start: i64, duration: i64, quiet: &[[f64; 2]]) -> i64 {
@@ -123,13 +157,14 @@ pub fn transcribe(s: &Store, m: &Media, cancel: &Cancel, force: bool) -> Result<
         .arg("-f")
         .arg(&wav)
         .args([
-            "-l", &language, "-t", "4", "-oj", "-sow", "-ml", "58", "-of",
+            "-l", &language, "-t", "4", "-ojf", "-sow", "-ml", "58", "-of",
         ])
         .arg(tmp.path().join("words"));
     let duration = (m.duration * 1000.).ceil() as i64;
     ensure!(duration > 0, "empty audio source");
     let checkpoint = dir.join("transcription.pending.json");
     let signature = json!([
+        2,
         m.fingerprint,
         model_hash,
         language,
@@ -206,7 +241,26 @@ pub fn transcribe(s: &Store, m: &Media, cancel: &Cancel, force: bool) -> Result<
         fingerprint(&source)? == hash,
         "source changed while transcribing"
     );
-    let result = json!({"fingerprint":hash,"original":m.fingerprint,"language":language,"engine":"whisper.cpp","model_hash":model_hash,"transcription":cues});
+    // Only suggest cuts backed by an actual quiet interval outside the cue.
+    for cue in &mut cues {
+        let a = cue["offsets"]["from"].as_i64().unwrap();
+        let b = cue["offsets"]["to"].as_i64().unwrap();
+        let mut left = None;
+        let mut right = None;
+        for [x, y] in &quiet {
+            let lo = (x * 1000.).round() as i64 + 50;
+            let hi = (y * 1000.).round() as i64 - 50;
+            if lo <= hi && lo <= a && hi >= a - 450 {
+                left = Some(hi.min(a));
+            }
+            if lo <= hi && hi >= b && lo <= b + 450 {
+                right = Some(lo.max(b));
+                break;
+            }
+        }
+        cue["quiet_cuts_ms"] = json!([left, right]);
+    }
+    let result = json!({"word_index":2,"fingerprint":hash,"original":m.fingerprint,"language":language,"engine":"whisper.cpp","model_hash":model_hash,"transcription":cues});
     write(&dest, &serde_json::to_vec(&result)?, true)?;
     let _ = fs::remove_file(checkpoint);
     Ok(result)
@@ -356,6 +410,16 @@ fn audible(p: &Project, track: &str) -> HashSet<String> {
         .collect()
 }
 pub fn search(s: &Store, p: &Project, timeline: bool, track: &str, id: &str) -> Result<Search> {
+    search_in(s, p, timeline, track, id, Default::default())
+}
+fn search_in(
+    s: &Store,
+    p: &Project,
+    timeline: bool,
+    track: &str,
+    id: &str,
+    bin: crate::editorial::BinFilter<'_>,
+) -> Result<Search> {
     if !track.is_empty() {
         ensure!(
             timeline && p.track(track)?.kind == "audio",
@@ -376,7 +440,7 @@ pub fn search(s: &Store, p: &Project, timeline: bool, track: &str, id: &str) -> 
     }
     let mut result = Search::default();
     for m in p.chronology()? {
-        if !m.audio || !id.is_empty() && m.id != id {
+        if !bin.matches(m) || !m.audio || !id.is_empty() && m.id != id {
             continue;
         }
         let clips = placements.get(m.id.as_str());
@@ -457,7 +521,18 @@ pub fn query(s: &Store, p: &Project, req: &Value) -> Result<Value> {
         timeline || req.get("start").is_none() && req.get("end").is_none(),
         "source search uses media offsets, not timeline ranges"
     );
-    let result = search(s, p, timeline, track, id)?;
+    ensure!(
+        req.get("bin").is_none() || req.get("gap_frames").is_none(),
+        "omit bin when checking timeline gaps"
+    );
+    let result = search_in(
+        s,
+        p,
+        timeline,
+        track,
+        id,
+        crate::editorial::BinFilter::new(req)?,
+    )?;
     let offset = req["offset"].as_u64().unwrap_or(0) as usize;
     let limit = req["limit"].as_u64().unwrap_or(40).min(500) as usize;
     let matches: Vec<_> = result
@@ -469,6 +544,26 @@ pub fn query(s: &Store, p: &Project, req: &Value) -> Result<Value> {
         })
         .collect();
     let page: Vec<_> = matches.iter().skip(offset).take(limit).collect();
+    if req["format"] == "compact" {
+        ensure!(
+            req.get("caption_track").is_none() && req.get("gap_frames").is_none(),
+            "use full dialogue for captions or gaps"
+        );
+        return crate::editorial::rows(
+            req,
+            &["ref", "from_ms", "to_ms", "text"],
+            page.iter().map(|c| {
+                let mut v = json!(c);
+                v["ref"] = crate::editorial::short(p, &c.media);
+                v["bin"] = json!(p.asset(&c.media).ok().map(|m| &m.bin));
+                v["start"] = json!(c.start);
+                v["end"] = json!(c.end);
+                v["clip"] = json!(c.clip);
+                v["track"] = json!(c.track);
+                v
+            }),
+        );
+    }
     let mut out = json!({"revision":p.revision,"total":matches.len(),"cues":page,"missing":result.missing,"invalid":result.invalid,"reversed_clips":result.reverse});
     if let Some(min) = req.get("gap_frames") {
         let min = min.as_i64().context("gap_frames must be an integer")?;

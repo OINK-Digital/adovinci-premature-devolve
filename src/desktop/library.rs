@@ -929,6 +929,7 @@ impl Editor {
         });
         for (title, v) in [
             ("Camera", &mut m.camera),
+            ("Recording profile", &mut m.profile),
             ("Tags", &mut m.tags),
             ("Session", &mut m.session),
         ] {
@@ -995,6 +996,101 @@ impl Editor {
                 }
             }
         });
+        if m.width > 0 {
+            ui.collapsing("Contact sheets", |ui| {
+                let dir = cache(s, &m);
+                let path = dir.join("index.json");
+                let Ok(stamp) = fs::metadata(&path).and_then(|f| f.modified()) else {
+                    ui.small("Index this source to generate sheets.");
+                    return;
+                };
+                if self
+                    .assets
+                    .sheet_index
+                    .as_ref()
+                    .is_none_or(|(file, time, _, _)| file != &path || time != &stamp)
+                {
+                    let sheets = fs::read(&path)
+                        .ok()
+                        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+                        .filter(|v| v["original"] == m.fingerprint)
+                        .and_then(|v| v["storyboard"].as_array().cloned())
+                        .unwrap_or_default();
+                    self.assets.sheet_index = Some((path, stamp, sheets, 0));
+                    self.assets.sheet = None;
+                }
+                let (_, _, pages, page) = self.assets.sheet_index.as_mut().unwrap();
+                if pages.is_empty() {
+                    ui.small("Index this source to generate sheets.");
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(*page > 0, Button::new("Previous")).clicked() {
+                        *page -= 1;
+                    }
+                    ui.label(format!("{} / {}", *page + 1, pages.len()));
+                    if ui
+                        .add_enabled(*page + 1 < pages.len(), Button::new("Next"))
+                        .clicked()
+                    {
+                        *page += 1;
+                    }
+                });
+                let Some(name) = pages[*page]["file"]
+                    .as_str()
+                    .filter(|n| n.starts_with("board-") && !n.contains(['/', '\\']))
+                else {
+                    return;
+                };
+                let file = dir.join(name);
+                if self
+                    .assets
+                    .sheet
+                    .as_ref()
+                    .is_none_or(|(path, _)| path != &file)
+                {
+                    let Ok(img) = image::open(&file) else {
+                        ui.small("Index this source to restore missing sheets.");
+                        return;
+                    };
+                    let img = img.to_rgb8();
+                    let texture = ui.ctx().load_texture(
+                        name,
+                        ColorImage::from_rgb([img.width() as usize, img.height() as usize], &img),
+                        TextureOptions::LINEAR,
+                    );
+                    self.assets.sheet = Some((file, texture));
+                }
+                let tex = &self.assets.sheet.as_ref().unwrap().1;
+                let Some(times) = pages[*page]["seconds"].as_array() else {
+                    return;
+                };
+                ui.small("Select a frame to seek in the source.");
+                let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.).max(1.);
+                for (row, pair) in times.chunks(2).enumerate() {
+                    ui.horizontal(|ui| {
+                        for (column, time) in pair.iter().enumerate() {
+                            let i = row * 2 + column;
+                            let x = (i % 4) as f32 * 0.25;
+                            let h = 168. / tex.size_vec2().y;
+                            let y = (i / 4) as f32 * h;
+                            let uv = Rect::from_min_size(pos2(x, y), vec2(0.25, h));
+                            let tile = Image::new((tex.id(), vec2(width, width * 168. / 256.)))
+                                .uv(uv)
+                                .sense(Sense::click());
+                            if ui.add(tile).clicked()
+                                && let Some(t) = time.as_f64()
+                                && let Ok(src) = api::source(&self.p, &m)
+                            {
+                                self.player.source = Some(src);
+                                self.player.invalidate();
+                                self.player.seek((t * self.p.settings.fps).round() as i64);
+                            }
+                        }
+                    });
+                }
+            });
+        }
         if !m.observations.is_empty() {
             ui.collapsing(format!("Scene notes ({})", m.observations.len()), |ui| {
                 for note in &m.observations {

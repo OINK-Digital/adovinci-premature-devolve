@@ -8,6 +8,20 @@ use std::{io::BufRead, path::PathBuf};
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let file = args.next().map(PathBuf::from);
+    if file.as_deref() == Some(std::path::Path::new("install-luts")) {
+        let Some(root) = args.next() else {
+            eprintln!("adovinci install-luts FOLDER");
+            std::process::exit(2)
+        };
+        match adovinci::luts::install(&PathBuf::from(root)) {
+            Ok(count) => println!("Installed {count} LUTs"),
+            Err(err) => {
+                eprintln!("{err:#}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     if file
         .as_ref()
         .is_some_and(|f| f == std::path::Path::new("api"))

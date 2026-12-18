@@ -17,6 +17,8 @@ pub struct Media {
     pub lrv: String,
     pub name: String,
     pub camera: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile: String,
     pub session: String,
     pub recorded: String,
     pub timestamp: i64,
@@ -280,6 +282,12 @@ pub struct Project {
     pub tracks: Vec<Track>,
     pub media: Vec<Media>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub brief: Map<Value>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub notes: Map<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bins: Vec<String>,
     pub clips: Vec<Clip>,
     pub markers: Vec<Marker>,
@@ -311,6 +319,9 @@ impl Default for Project {
             })
             .collect(),
             media: vec![],
+            media_refs: vec![],
+            brief: Map::new(),
+            notes: Map::new(),
             bins: vec![],
             clips: vec![],
             markers: vec![],
@@ -340,6 +351,16 @@ fn number(op: &Value, key: &str) -> Result<i64> {
     Ok(n)
 }
 impl Project {
+    pub fn register_refs(&mut self) {
+        let known: HashSet<_> = self.media_refs.iter().map(String::as_str).collect();
+        let missing: Vec<_> = self
+            .media
+            .iter()
+            .filter(|m| !known.contains(m.id.as_str()))
+            .map(|m| m.id.clone())
+            .collect();
+        self.media_refs.extend(missing);
+    }
     pub fn media_bins(&self) -> BTreeSet<&str> {
         let mut bins = BTreeSet::new();
         for mut path in self
@@ -423,6 +444,10 @@ impl Project {
                 .iter()
                 .all(|m| (0..=1_000_000_000).contains(&m.frame)),
             "invalid marker"
+        );
+        ensure!(
+            self.media_refs.iter().collect::<HashSet<_>>().len() == self.media_refs.len(),
+            "duplicate media reference"
         );
         let mut ids = HashSet::new();
         for id in self
@@ -561,6 +586,7 @@ impl Project {
     }
     pub fn apply(&self, ops: &[Value]) -> Result<Self> {
         let mut next = self.clone();
+        next.register_refs();
         for (i, op) in ops.iter().enumerate() {
             next.edit(op)
                 .and_then(|_| next.validate())
@@ -568,11 +594,23 @@ impl Project {
         }
         Ok(next)
     }
-    fn edit(&mut self, op: &Value) -> Result<()> {
+    pub(crate) fn edit(&mut self, op: &Value) -> Result<()> {
         let id = op["id"].as_str().unwrap_or("");
         let v = &op["value"];
         let fps = self.settings.fps;
         match field(op, "op")? {
+            "brief" => self.brief = serde_json::from_value(v.clone())?,
+            "note" => {
+                ensure!(
+                    !id.trim().is_empty() && op.get("value").is_some(),
+                    "note id and value required"
+                );
+                if v.is_null() {
+                    self.notes.remove(id);
+                } else {
+                    self.notes.insert(id.into(), v.clone());
+                }
+            }
             "title" => self.title = field(op, "value")?.into(),
             "settings" => {
                 let old = self.settings.fps;
@@ -609,7 +647,13 @@ impl Project {
                 self.unlocked(id)?;
                 self.tracks.retain(|t| t.id != id)
             }
-            "add_media" => self.media.push(serde_json::from_value(v.clone())?),
+            "add_media" => {
+                let m: Media = serde_json::from_value(v.clone())?;
+                if !self.media_refs.contains(&m.id) {
+                    self.media_refs.push(m.id.clone());
+                }
+                self.media.push(m);
+            }
             "add_bin" => {
                 let bin = field(op, "value")?;
                 ensure!(

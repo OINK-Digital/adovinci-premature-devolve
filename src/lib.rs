@@ -1,8 +1,13 @@
 pub mod api;
+mod board;
 pub mod broll;
 pub mod cache;
+mod cuts;
 pub mod editing;
+pub mod editorial;
+pub mod luts;
 pub mod fonts;
+mod graphics;
 pub mod measure;
 pub mod media;
 pub mod model;
@@ -10,6 +15,8 @@ pub mod processing;
 pub mod render;
 pub mod review;
 mod segments;
+mod shortcuts;
+mod signals;
 pub mod speech;
 pub mod store;
 #[cfg(test)]
