@@ -389,12 +389,14 @@ fn graph(
             let mut crop_aspect = None;
             if sound || t.kind == "video" {
                 let m = p.asset(&x.media)?;
+                let masked = !sound && !m.matte.is_empty() && param("remove_background", 0.) > 0.5;
                 let path = s.locate(m, o.preview)?;
+                let proxy = o.preview && !m.proxy.is_empty() && path == s.resolve(&m.proxy);
                 if !sound {
                     inputs.push(PictureInput {
                         start,
                         stop,
-                        proxy: o.preview && !m.proxy.is_empty() && path == s.resolve(&m.proxy),
+                        proxy,
                         still: m.still,
                         path: path.clone(),
                     });
@@ -556,6 +558,42 @@ fn graph(
                     continue;
                 }
                 f = format!("[{idx}:v:0]setpts=PTS-STARTPTS");
+                if masked {
+                    // Merge before retiming and crop so both streams follow the same edit.
+                    // Travel projects only have a scaled proxy. Restore the mask's pixel grid.
+                    if proxy {
+                        f += &format!(",scale={}:{},setsar=1", m.width, m.height);
+                    }
+                    let mask = s.resolve(&m.matte);
+                    ensure!(
+                        mask.is_file(),
+                        "Missing webcam mask. Disable Remove background or regenerate it."
+                    );
+                    c.args(["-ss", &seek.to_string(), "-t", &take.to_string(), "-i"])
+                        .arg(mask);
+                    let sigma = param("mask_feather", 0.).clamp(0., 8.);
+                    let blur = if sigma > 0. {
+                        format!(",gblur=sigma={sigma}")
+                    } else {
+                        String::new()
+                    };
+                    let threshold = param("mask_threshold",0.5).clamp(0.01,0.99);
+                    let softness = param("mask_transition",1.).clamp(0.01,1.);
+                    let adjust = format!(",lut=y='if(eq(val,0)+eq(val,255),val,clip((val-{})/{}+127.5,0,255))'",threshold*255.,softness);
+                    let grow = param("mask_expand",0.).round().clamp(-6.,6.) as i32;
+                    let morph = if grow<0 {",erosion"} else {",dilation"}.repeat(grow.unsigned_abs() as usize);
+                    f += &format!(",format=rgba[cam{n}];[{input}:v:0]setpts=PTS-STARTPTS,format=gray{adjust}{morph}{blur}");
+                    input += 1;
+                    if !x.paint.is_empty() {
+                        ensure!(m.width<=4096 && m.height<=4096,"Unsupported webcam dimensions");
+                        let file=dir.join(format!("paint-{n}.png"));
+                        crate::recording::raster(&x.paint,m.width,m.height).save(&file)?;
+                        c.arg("-i").arg(file);
+                        f+=&format!(",format=rgb24[auto{n}];[auto{n}][{input}:v:0]overlay=format=rgb:repeatlast=1,format=gray");
+                        input+=1;
+                    }
+                    f+=&format!("[mask{n}];[cam{n}][mask{n}]alphamerge");
+                }
                 if x.speed == 0. {
                     f += ",trim=end_frame=1"
                 } else if !m.still {
@@ -1281,6 +1319,7 @@ fn publish(dest: &Path, path: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Clone)]
 pub struct PictureInput {
     pub start: i64,
     pub stop: i64,

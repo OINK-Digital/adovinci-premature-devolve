@@ -340,6 +340,48 @@ impl Editor {
             }
         });
         self.key_easing(ui);
+        if !audio
+            && let Ok(media) = self.p.asset(&c.media)
+            && media.width > 0
+            && !media.studio_take.is_empty()
+            && (media.path.ends_with("Webcam.mkv") || !media.matte.is_empty())
+        {
+            if !media.matte.is_empty()
+                && self
+                    .store
+                    .as_ref()
+                    .is_some_and(|s| s.resolve(&media.matte).is_file())
+            {
+                let mut on = c.at("remove_background", 0., 0.) > 0.5;
+                if ui.checkbox(&mut on, "Remove background").changed() {
+                    c.params
+                        .insert("remove_background".into(), if on { 1. } else { 0. });
+                }
+                if on {
+                    if ui.add_enabled(!self.studio.busy(),Button::new("Paint and adjust mask")).clicked()
+                        && let Err(e)=self.edit_mask(c,f){self.status=e.to_string();}
+                    let mut softness = c.at("mask_feather", 0., 0.);
+                    if ui
+                        .add(Slider::new(&mut softness, 0.0..=8.).text("Edge softness"))
+                        .changed()
+                    {
+                        c.params.insert("mask_feather".into(), softness);
+                    }
+                }
+            } else {
+                if c.at("remove_background", 0., 0.) > 0.5 {
+                    ui.colored_label(CORAL, "Webcam mask missing");
+                    if ui.button("Use original webcam").clicked() {
+                        c.params.remove("remove_background");
+                    }
+                }
+                if ui.button("Generate background mask…").on_hover_text("Optional full recording pass for clips without a live mask").clicked()
+                    && let Err(e) = self.mask_clip(&c.id)
+                {
+                    self.status = format!("{e:#}");
+                }
+            }
+        }
         let mut group = |ui: &mut Ui, heading: &str, fields: &[(&str, f64)]| {
             CollapsingHeader::new(heading)
                 .default_open(matches!(heading, "Audio" | "Transform" | "Virtual camera"))

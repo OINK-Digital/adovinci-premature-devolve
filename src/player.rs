@@ -19,7 +19,30 @@ struct Snapshot {
 use adovinci::{media::Cancel, model::*, render::*, store::*};
 use eframe::egui::*;
 use std::{collections::VecDeque, sync::mpsc, thread, time::Instant};
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PlaybackSettings {
+    pub memory: usize,
+    pub seconds: usize,
+    pub parallel: bool,
+}
+impl Default for PlaybackSettings {
+    fn default() -> Self {
+        Self {
+            memory: 384,
+            seconds: 4,
+            parallel: thread::available_parallelism().is_ok_and(|n| n.get() >= 8),
+        }
+    }
+}
+type Blocks = mpsc::Receiver<Result<Arc<Frames>, String>>;
 pub struct Player {
+    pub prefs: PlaybackSettings,
+    queue_limit: usize,
+    reserve: usize,
+    refilling: bool,
+    stalls: u64,
+    buffered_seconds: f64,
     pub speaker: Option<Speaker>,
     pub audio_error: String,
     pub scrub_audio: bool,
@@ -39,7 +62,7 @@ pub struct Player {
     pub error: String,
     pub input_label: &'static str,
     pub input_paths: String,
-    rx: Option<mpsc::Receiver<Result<Arc<Frames>, String>>>,
+    rx: Option<VecDeque<Blocks>>,
     cancel: Cancel,
     queue: VecDeque<Arc<Frames>>,
     snapshot: Option<Snapshot>,
@@ -68,6 +91,12 @@ impl Player {
     fn new(speaker: Option<Speaker>, error: String) -> Self {
         Self {
             speaker,
+            prefs: Default::default(),
+            queue_limit: 2,
+            reserve: 2,
+            refilling: false,
+            stalls: 0,
+            buffered_seconds: 0.,
             audio_error: error,
             scrub_audio: true,
             scrub_info: String::new(),
@@ -108,6 +137,34 @@ impl Drop for Player {
     }
 }
 impl Player {
+    pub fn keep_sequence_cache(&mut self, revision: u64) {
+        if let Some(snapshot) = &mut self.snapshot
+            && snapshot.key.source.is_none()
+        {
+            snapshot.key.revision = revision;
+        }
+    }
+    pub fn clear_cache(&mut self) {
+        self.stop();
+        self.snapshot = None;
+        self.dirty = false;
+        self.stalls = 0;
+        self.scrub_info.clear();
+    }
+    pub fn cache_status(&self) -> String {
+        let (bytes, limit, hits, misses) = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.cache.usage())
+            .unwrap_or((0, self.prefs.memory.clamp(96, 1024) * 1024 * 1024, 0, 0));
+        format!(
+            "{:.1} s ready · {} / {} MiB in RAM · {hits} hits · {misses} misses · {} refills",
+            self.buffered_seconds,
+            bytes / 1048576,
+            limit / 1048576,
+            self.stalls
+        )
+    }
     pub fn clear_picture(&mut self) {
         self.texture = None;
         self.rgb.clear();
@@ -118,6 +175,7 @@ impl Player {
     }
     pub fn pending(&self) -> bool {
         self.dirty
+            || self.refilling
             || self.rx.is_some() && self.started.is_none() && (self.playing || self.last.is_none())
     }
     pub fn invalidate(&mut self) {
@@ -133,6 +191,8 @@ impl Player {
         self.scrub = None;
         self.rx = None;
         self.queue.clear();
+        self.refilling = false;
+        self.buffered_seconds = 0.;
         if let Some(s) = &self.speaker {
             s.clear()
         }
@@ -222,7 +282,11 @@ impl Player {
                 proxy: self.proxy,
             };
             if self.snapshot.as_ref().is_none_or(|view| view.key != key) {
-                let budget = if q.settings.battery { 24 } else { 72 };
+                let budget = self
+                    .prefs
+                    .memory
+                    .clamp(96, 1024)
+                    .min(if q.settings.battery { 96 } else { 1024 });
                 self.snapshot = Some(Snapshot {
                     key,
                     project: Arc::new(q.clone()),
@@ -250,116 +314,153 @@ impl Player {
             }
             self.base = self.frame;
             self.until = if reverse { a } else { b };
-            let (mut at, width, proxy) = (self.frame, monitor_width(&q, self.width), self.proxy);
-            let store = s.clone();
-            let (tx, rx) = mpsc::sync_channel(if play && !q.settings.battery { 2 } else { 1 });
-            self.rx = Some(rx);
+            let (at, width, proxy) = (self.frame, monitor_width(&q, self.width), self.proxy);
+            let chunk = if play { playback_chunk(&q, width) } else { 1 };
+            let [w, h] = preview_size(&q, width);
+            let bytes =
+                chunk as usize * (w as usize * h as usize * 3 + (384000. / fps).ceil() as usize);
+            let capacity = cache.usage().1 / bytes.max(1);
+            let lanes = if play && self.prefs.parallel && !q.settings.battery && capacity >= 6 {
+                2
+            } else {
+                1
+            };
+            let blocks_per_second = fps * self.rate.abs() / chunk as f64;
+            self.queue_limit = ((self.prefs.seconds.clamp(1, 10) as f64 * blocks_per_second).ceil()
+                as usize)
+                .clamp(2, capacity.saturating_sub(lanes * 2).max(2));
+            self.reserve = (blocks_per_second.ceil() as usize).clamp(2, self.queue_limit);
             self.cancel = Cancel::default();
-            let cancel = self.cancel.clone();
-            let context = ctx.clone();
             if !play && let Some(hit) = cache.lookup(at, 1, false) {
-                self.rx = None;
                 self.queue.push_back(hit);
             } else {
-                self.workers.push(thread::spawn(move || {
-                    let chunk = if play { playback_chunk(&q, width) } else { 1 };
-                    loop {
-                        if cancel.cancelled() {
-                            break;
+                // Align to a common frame grid so seeking into a cached block reuses its tail.
+                // Each lane has a bounded mailbox. Consume strictly in timeline order.
+                let initial = if reverse {
+                    at.rem_euclid(chunk) + 1
+                } else {
+                    chunk - at.rem_euclid(chunk)
+                };
+                let sign = if reverse { -1 } else { 1 };
+                let mut channels = VecDeque::new();
+                for lane in 0..lanes {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    channels.push_back(rx);
+                    let (q, cache, store, cancel, context) = (
+                        q.clone(),
+                        cache.clone(),
+                        s.clone(),
+                        self.cancel.clone(),
+                        ctx.clone(),
+                    );
+                    let mut at = if lane == 0 { at } else { at + sign * initial };
+                    let mut step = if lane == 0 { initial } else { chunk };
+                    self.workers.push(thread::spawn(move || {
+                        loop {
+                            if cancel.cancelled() {
+                                break;
+                            }
+                            let count = if !play {
+                                1
+                            } else if reverse {
+                                step.min(at - a + 1)
+                            } else {
+                                step.min(b - at)
+                            };
+                            if count <= 0 {
+                                break;
+                            }
+                            let first = if play && reverse { at - count + 1 } else { at };
+                            let hit = if play {
+                                cache.playback(first, count, fps)
+                            } else {
+                                None
+                            };
+                            let result = if let Some(hit) = hit {
+                                Ok(hit)
+                            } else {
+                                frames(&store, &q, first, count, width, proxy, play, &cancel)
+                                    .map(|data| {
+                                        let data = Arc::new(data);
+                                        if !cancel.cancelled() {
+                                            cache.insert(data.clone())
+                                        }
+                                        data
+                                    })
+                                    .map_err(|e| format!("{e:#}"))
+                            };
+                            let failed = result.is_err();
+                            if tx.send(result).is_err() {
+                                break;
+                            }
+                            context.request_repaint();
+                            if !play || failed {
+                                break;
+                            }
+                            at += sign * (step + (lanes as i64 - 1) * chunk);
+                            step = chunk;
                         }
-                        let count = if !play {
-                            1
-                        } else if reverse {
-                            chunk.min(at - a + 1)
-                        } else {
-                            chunk.min(b - at)
-                        };
-                        if count <= 0 {
-                            break;
-                        }
-                        let first = if play && reverse { at - count + 1 } else { at };
-                        let result = if let Some(hit) = cache.lookup(first, count, play) {
-                            Ok(hit)
-                        } else {
-                            frames(&store, &q, first, count, width, proxy, play, &cancel)
-                                .map(|data| {
-                                    let data = Arc::new(data);
-                                    if !cancel.cancelled() {
-                                        cache.insert(data.clone())
-                                    }
-                                    data
-                                })
-                                .map_err(|e| format!("{e:#}"))
-                        };
-                        let failed = result.is_err();
-                        if tx.send(result).is_err() {
-                            break;
-                        }
-                        context.request_repaint();
-                        if !play || failed {
-                            break;
-                        }
-                        at += if reverse { -count } else { count };
-                    }
-                }));
+                    }));
+                }
+                self.rx = Some(channels);
             }
         }
-        if self.queue.len() < 2 {
-            if let Some(rx) = &self.rx {
-                match rx.try_recv() {
-                    Ok(Ok(data)) => {
-                        if self.playing {
-                            if let Some(speaker) = &self.speaker {
-                                // Prepare rate changes before taking the callback lock.
-                                let adjusted;
-                                let pcm = if self.rate == 1. {
-                                    data.samples.as_slice()
-                                } else {
-                                    let len = sample_span(
-                                        data.first,
-                                        data.first + data.count as i64,
-                                        fps,
-                                        48000. / self.rate.abs(),
-                                    ) as usize;
-                                    adjusted = (0..len)
-                                        .flat_map(|i| {
-                                            let j = (i as f64 * self.rate.abs()) as usize;
-                                            let j = if self.rate < 0. {
-                                                (data.samples.len() / 2).saturating_sub(j + 1)
-                                            } else {
-                                                j
-                                            };
-                                            [
-                                                data.samples.get(j * 2).copied().unwrap_or(0.),
-                                                data.samples.get(j * 2 + 1).copied().unwrap_or(0.),
-                                            ]
-                                        })
-                                        .collect::<Vec<_>>();
-                                    adjusted.as_slice()
-                                };
-                                let mut state = speaker.queue.lock().unwrap();
-                                state.paused = self.preroll || self.started.is_none();
-                                state.pcm.extend(pcm.iter().copied());
-                            }
+        while self.queue.len() < self.queue_limit {
+            let Some(rx) = &mut self.rx else { break };
+            match rx.front().unwrap().try_recv() {
+                Ok(Ok(data)) => {
+                    rx.rotate_left(1);
+                    if self.playing {
+                        if let Some(speaker) = &self.speaker {
+                            // Prepare rate changes before taking the callback lock.
+                            let adjusted;
+                            let pcm = if self.rate == 1. {
+                                data.samples.as_slice()
+                            } else {
+                                let len = sample_span(
+                                    data.first,
+                                    data.first + data.count as i64,
+                                    fps,
+                                    48000. / self.rate.abs(),
+                                ) as usize;
+                                adjusted = (0..len)
+                                    .flat_map(|i| {
+                                        let j = (i as f64 * self.rate.abs()) as usize;
+                                        let j = if self.rate < 0. {
+                                            (data.samples.len() / 2).saturating_sub(j + 1)
+                                        } else {
+                                            j
+                                        };
+                                        [
+                                            data.samples.get(j * 2).copied().unwrap_or(0.),
+                                            data.samples.get(j * 2 + 1).copied().unwrap_or(0.),
+                                        ]
+                                    })
+                                    .collect::<Vec<_>>();
+                                adjusted.as_slice()
+                            };
+                            let mut state = speaker.queue.lock().unwrap();
+                            state.paused = self.preroll || self.started.is_none() || self.refilling;
+                            state.pcm.extend(pcm.iter().copied());
                         }
-
-                        self.queue.push_back(data);
                     }
-                    Ok(Err(e)) => {
-                        self.error = e;
+
+                    self.queue.push_back(data);
+                }
+                Ok(Err(e)) => {
+                    self.error = e;
+                    self.stop();
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.rx = None;
+                    if self.queue.is_empty() && self.started.is_none() && self.last.is_none() {
+                        self.error = "Preview worker stopped before returning a frame".into();
                         self.stop();
                         return;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.rx = None;
-                        if self.queue.is_empty() && self.started.is_none() && self.last.is_none() {
-                            self.error = "Preview worker stopped before returning a frame".into();
-                            self.stop();
-                            return;
-                        }
-                    }
-                    _ => {}
                 }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         // Start the audio clock and picture together with a block in reserve.
@@ -367,7 +468,7 @@ impl Player {
         if self.playing
             && self.started.is_none()
             && !self.queue.is_empty()
-            && (self.queue.len() >= 2 || self.rx.is_none())
+            && (self.queue.len() >= self.reserve || self.rx.is_none())
         {
             self.started = Some(Instant::now());
             if let Some(speaker) = &self.speaker {
@@ -378,7 +479,17 @@ impl Player {
             let elapsed = if self.preroll {
                 0.
             } else if let Some(s) = &self.speaker {
-                let state = s.queue.lock().unwrap();
+                let mut state = s.queue.lock().unwrap();
+                self.buffered_seconds = state.pcm.len() as f64 / 96000.;
+                if !self.refilling && self.rx.is_some() && state.pcm.is_empty() {
+                    self.stalls += 1;
+                    self.refilling = true;
+                    state.paused = true;
+                }
+                if self.refilling && (self.rx.is_none() || self.queue.len() >= self.reserve) {
+                    state.paused = false;
+                    self.refilling = false;
+                }
                 self.level = state.peak;
                 if self.rx.is_none() && state.pcm.is_empty() {
                     (self.until - self.base).abs() as f64 / fps / self.rate.abs() + 1.

@@ -3,6 +3,8 @@ mod dialogue;
 mod export;
 mod inspector;
 mod library;
+mod masking;
+mod studio;
 mod timeline;
 mod titles;
 use crate::{player::Player, sound::*};
@@ -81,6 +83,7 @@ impl Drop for Job {
 }
 #[derive(Default)]
 struct Assets {
+    expanded: std::collections::HashSet<String>,
     textures: HashMap<String, TextureHandle>,
     sheet: Option<(PathBuf, TextureHandle)>,
     sheet_index: Option<(PathBuf, std::time::SystemTime, Vec<Value>, usize)>,
@@ -116,6 +119,8 @@ pub struct Editor {
     player: Player,
     assets: Assets,
     voice: Voice,
+    studio: studio::Studio,
+    mask_editor:Option<masking::Edit>,
     last_poll: Instant,
     modified: Option<std::time::SystemTime>,
     status: String,
@@ -186,6 +191,8 @@ impl Editor {
             p: Project::default(),
             player: Player::default(),
             assets: Assets::default(),
+            studio: studio::Studio::restore(cc.storage),
+            mask_editor:None,
             voice: Voice {
                 count: 3,
                 track: "A2".into(),
@@ -237,12 +244,14 @@ impl Editor {
             ease: "smooth".into(),
             mark: 0,
         };
+        e.player.prefs=cc.storage.and_then(|s|eframe::get_value(s,"playback_settings")).unwrap_or_default();
         if let Some(file) = file {
             e.open(file, false)
         }
         e
     }
     fn open(&mut self, path: PathBuf, new: bool) {
+        if self.studio.busy() {self.status="Finish this recording before changing projects".into();return}
         if !self.leave() {
             return;
         }
@@ -350,11 +359,17 @@ impl Editor {
                             .any(|op| op["id"] == id || op["op"] == "settings")
                     {
                         self.player.source =
-                            self.p.asset(&id).and_then(|m| api::source(&self.p, m)).ok();
+                            self.p.asset(&id).and_then(|m| self.library_source(m)).ok();
                         self.player.invalidate();
                     }
-                } else if action != "apply" || ops.iter().any(|op| op["op"] != "add_media") {
+                } else if action != "apply" || ops.iter().any(|op| match op["op"].as_str(){
+                    Some("add_media"|"add_bin"|"title"|"note")=>false,
+                    Some("media")=> self.p.clips.iter().any(|c|op["id"]==c.media),
+                    _=>true,
+                }) {
                     self.player.invalidate();
+                } else {
+                    self.player.keep_sequence_cache(self.p.revision);
                 }
                 self.status = format!("Saved   /   Revision {}", self.p.revision)
             }
@@ -482,9 +497,6 @@ impl Editor {
                                 {
                                     self.jobs
                                         .push_back(Task::Process(id.clone(), "Index".into()))
-                                }
-                                if self.player.source.is_none() {
-                                    self.player.dirty = true
                                 }
                             }
                         }
@@ -695,6 +707,11 @@ impl Editor {
                 self.change("redo", vec![])
             }
             ui.separator();
+            if self.studio.background() {
+                self.studio.bar(ui);
+            } else if ui.button(RichText::new("● Record").color(CORAL)).clicked() {
+                self.open_studio()
+            }
             let space = (ui.available_width() - 502.).max(0.);
             if space > 65. {
                 ui.add_sized(
@@ -717,6 +734,7 @@ impl Editor {
                     self.dialog = "Export".into()
                 }
                 for d in ["Project", "Codex", "Voiceover", "Dialogue", "History"] {
+                    if d=="Voiceover" && self.studio.busy(){continue}
                     if ui.button(d).clicked() {
                         self.dialog = d.into()
                     }
@@ -777,6 +795,12 @@ impl Editor {
 }
 impl eframe::App for Editor {
     fn save(&mut self, s: &mut dyn eframe::Storage) {
+        eframe::set_value(s,"playback_settings",&self.player.prefs);
+        eframe::set_value(s, "studio_layout", &self.studio.layout);
+        eframe::set_value(s,"studio_gains",&self.studio.gains);
+        if let Some(layout) = &self.studio.saved {
+            eframe::set_value(s, "studio_saved", layout);
+        }
         if let Some(p) = self.position {
             eframe::set_value(s, "monitor", &p)
         }
@@ -784,6 +808,10 @@ impl eframe::App for Editor {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(200));
         if ctx.input(|i| i.viewport().close_requested()) {
+            if self.studio.busy() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                return;
+            }
             if !self.leave() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose)
             }
@@ -800,6 +828,12 @@ impl eframe::App for Editor {
             return;
         }
         self.poll();
+        if self.studio.open || self.studio.background() {
+            let was_open=self.studio.open;
+            self.recording_ui(ctx);
+            if was_open || self.studio.open {return}
+        }
+        if self.mask_editor.is_some(){self.mask_ui(ctx);return}
         self.jobs(ctx);
         let state = (
             self.jobs.len(),

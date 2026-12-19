@@ -29,6 +29,7 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSCameraUsageDescription</key><string>Preview and record the webcam you select in Recording Studio.</string>
 <key>NSMicrophoneUsageDescription</key><string>Record commentary into your current editing project.</string>
 </dict></plist>
 PLIST

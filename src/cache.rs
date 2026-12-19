@@ -15,11 +15,17 @@ pub struct FrameCache {
 struct Contents {
     chunks: VecDeque<Arc<Frames>>,
     bytes: usize,
+    hits: u64,
+    misses: u64,
 }
 fn weight(data: &Frames) -> usize {
     data.rgb.capacity() + data.samples.capacity() * std::mem::size_of::<f32>()
 }
 impl FrameCache {
+    pub fn usage(&self) -> (usize, usize, u64, u64) {
+        let state = self.inner.lock().unwrap();
+        (state.bytes, self.limit, state.hits, state.misses)
+    }
     pub fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -32,6 +38,19 @@ impl FrameCache {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
+        // A completed playback block supersedes any single-frame seek it covers.
+        if !data.samples.is_empty() {
+            let end = data.first + data.count as i64;
+            let mut reclaimed = 0;
+            inner.chunks.retain(|entry| {
+                let replace = entry.first >= data.first && entry.first + entry.count as i64 <= end;
+                if replace {
+                    reclaimed += weight(entry)
+                }
+                !replace
+            });
+            inner.bytes -= reclaimed;
+        }
         while inner.bytes + bytes > self.limit {
             let Some(old) = inner.chunks.pop_front() else {
                 break;
@@ -49,10 +68,49 @@ impl FrameCache {
             } else {
                 first >= data.first && first < data.first + data.count as i64
             }
-        })?;
+        });
+        let Some(i) = i else {
+            inner.misses += 1;
+            return None;
+        };
+        inner.hits += 1;
         let hit = inner.chunks.remove(i)?;
         inner.chunks.push_back(hit.clone());
         Some(hit)
+    }
+    /// After a seek, the first block may start inside a previously decoded interval.
+    pub fn playback(&self, first: i64, count: i64, fps: f64) -> Option<Arc<Frames>> {
+        let end = first + count;
+        let hit = {
+            let mut state = self.inner.lock().unwrap();
+            let Some(i) = state.chunks.iter().rposition(|d| {
+                !d.samples.is_empty() && d.first <= first && d.first + d.count as i64 >= end
+            }) else {
+                state.misses += 1;
+                return None;
+            };
+            let data = state.chunks.remove(i)?;
+            state.chunks.push_back(data.clone());
+            state.hits += 1;
+            data
+        };
+        if hit.first == first && hit.count as i64 == count {
+            return Some(hit);
+        }
+        let stride = hit.size[0] * hit.size[1] * 3;
+        let offset = (first - hit.first) as usize * stride;
+        let sample = |frame| crate::render::sample_span(hit.first, frame, fps, 48000.) as usize * 2;
+        Some(Arc::new(Frames {
+            first,
+            count: count as usize,
+            size: hit.size,
+            inputs: hit.inputs.clone(),
+            rgb: hit
+                .rgb
+                .get(offset..offset + count as usize * stride)?
+                .to_vec(),
+            samples: hit.samples.get(sample(first)..sample(end))?.to_vec(),
+        }))
     }
 }
 

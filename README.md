@@ -15,6 +15,7 @@ AdoVinci is a desktop video editor for cutting footage, mixing sound and reframi
 1. Install FFmpeg and FFprobe and add their folder to PATH. Use a build with libx264, libx265, drawtext, FreeType, v360 and zscale. Open a new PowerShell window and check that `ffmpeg -version` and `ffprobe -version` both work.
 2. Check [Releases](https://github.com/OINK-Digital/adovinci-premature-devolve/releases) for a Windows x64 ZIP. If available, extract it to a writable folder and launch `adovinci.exe`. Keep the accompanying files together.
 3. If there is no Windows package yet, follow the [source build instructions](#local-development-and-packaging). GitHub's **Download ZIP** contains source code only.
+4. For optional webcam and screen recording, follow [Recording Studio setup](#recording-studio-setup). To locate a take, see [Where recordings are saved](#where-recordings-are-saved).
 
 **Want help editing?** Follow the [illustrated guide to your first editing brief](docs/AGENT-GUIDE.md). It shows where to type, why you copy the brief and how to ask for feedback without saving changes.
 
@@ -38,6 +39,61 @@ On Windows, a console accompanies the desktop so the same executable can serve l
 6. **Prefer proxies** uses available proxies. Hover the monitor’s source indicator to see the actual video files used for that frame. A fallback to originals appears in orange. Detach opens an independent monitor. Move it to a second display and double-click for full screen. Escape returns to windowed mode. Turn off Detach to embed it again.
 7. Voiceover lets you monitor a microphone and choose an audio track, countdown and latency. Stop and insert creates an independent WAV. Replace covers the recorded section while retaining older takes.
 8. Choose an export location. The desktop editor locks editing while rendering and replaces an existing output only after a successful render. Project media is protected. Use H.264 or HEVC for MP4, ProRes for MOV, WAV for sound or PNG for one frame. Choose **Sequence** and **Match FPS** to inherit project settings. When the NVIDIA encoder initializes, the desktop editor defaults to NVIDIA GPU / H.264 with a 6 Mbps VBR target. Choose CPU / H.264 if hardware encoding fails. The preview resolution limits the long edge in either orientation and does not change export size. Final export ignores proxies unless preview use is explicitly selected.
+
+### Recording Studio
+
+Open **Record**, select a display or window, webcam and microphone, and click **Start preview**. Windows can also capture stereo sound from the default playback device. For a demonstration of AdoVinci itself, select the display containing the editor. Some hardware-accelerated or minimised windows can appear black with GDI capture.
+
+- **Mic** has input gain, a dBFS meter, mute, compression, noise gate and limiter. Speak normally during **Calibrate mic** for four seconds. It sets the gain to aim for peaks around −9 dBFS. Headphone monitoring stops when the take begins. Gain and audio processing are recorded into the WAV. The clip inspector provides additional playback gain.
+- **Presenter** places the camera over the screen. Drag it or resize with its corners. **Remove background** uses live recurrent video matting with Fast, Balanced and Detail modes. Adjust threshold, edge transition, shrink or grow, edge softness and smoothing. Lower threshold to retain more foreground.
+- **Paint fixed areas** opens the uncropped camera. Protect keeps your shirt or microphone visible, Remove hides a patch and Erase restores AI decisions. Painted areas stay in camera coordinates even when you lean away. Turn off painting and the black-and-white mask to return to the layout. **Save layout** stores the framing and brush strokes. Disconnect before recalling it.
+- **Record** returns to the normal editor for the countdown. Continue editing and playing the sequence. F9 starts or stops, F10 pauses or resumes and F11 shows or hides Studio during recording. Windows global shortcuts are listed while connected. Unavailable keys work only in the focused app.
+- Stop, name the take and choose **Save to media library**. The sequence stays unchanged. Double-click the recording to preview it. Drag it to a video lane to place linked sources, or expand the arrow to select individual parts. Ctrl-click parts for a subset. Silent drop omits sound from video placements. Select a placed webcam clip and open **Paint and adjust mask** for reversible corrections. The recorded mask stays separate from the original webcam. There is no automatic second pass.
+- Keep the project’s `.ado.data/Recordings` folder with the project. It contains the original room footage, audio and masks. **Keep files only** skips library registration. **Recover take** reopens a Studio folder with a layout and readable media. Recording uses 30 fps with a screen long edge up to 1920 pixels and a 1280 × 720 camera canvas.
+
+Studio uses Python 3, NumPy, OpenCV and FFmpeg. Background removal uses [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) with `~/.adovinci/models/rvm_mobilenetv3_fp32.onnx` and ONNX Runtime. Windows checks `~/.adovinci/studio-dml` for DirectML before using the default runtime. The app does not fetch models automatically. The experimental Mac path uses AVFoundation for displays and webcams. Window selection and desktop audio are Windows-only.
+
+#### Where recordings are saved
+
+In the media library, hover over the recording to see its path. Expand the arrow and hover over a component to identify its file. Resolve a relative path from the folder containing your `.ado` file.
+
+For example, if you saved `Tutorial.ado` in Documents, open **Documents → Tutorial.ado.data → Recordings** in File Explorer or Finder. Sort by date modified to find the latest take. Each recording gets a unique folder. The name you give it in the library does not rename that folder.
+
+```text
+Tutorial.ado
+Tutorial.ado.data/
+  Recordings/
+    Studio-<id>/
+      layout.json
+      Screen.mkv
+      Webcam.mkv
+      Mask.mkv
+      Mic-<id>.wav
+      Desktop-<id>.wav
+```
+
+Only enabled sources produce files. `Webcam.mkv` contains the full camera image, including the room. `Mask.mkv` stores the live transparency mask. Masks generated later in the inspector live under `Recordings/Masks`. Share an exported video if you want to keep the original room footage private.
+
+For a take saved with **Keep files only**, open **Record → Recover take**, choose its `Studio-<id>` folder, then name it and save it to the library. Recovery needs readable media and `layout.json`. Keep the entire project data folder together when moving or backing up your project.
+
+#### Recording Studio setup
+
+On Windows, use FFmpeg with DirectShow and GDI capture. The editor runs the worker with `python -I`. Use a Python environment where the following imports succeed in isolated mode.
+
+```powershell
+python -I -c "import cv2, numpy"
+ffmpeg -hide_banner -devices
+```
+
+If the imports fail, install NumPy and OpenCV in the Python environment the editor uses. For example, run `python -m pip install numpy opencv-python-headless` in a writable environment without another OpenCV package. For background removal, install `onnxruntime` in the same environment or install `onnxruntime-directml` in the dedicated Windows directory with `python -m pip install --target "$HOME/.adovinci/studio-dml" onnxruntime-directml`.
+
+Download [the MobileNetV3 FP32 model](https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx) into `%USERPROFILE%\.adovinci\models\`. The [Mac setup guide](docs/MACOS.md#recording-studio) includes the same model's checksum. Existing recordings with a saved mask can play without running the model again.
+
+### Playback and cache
+
+Open **Cache** above the program monitor to see buffered seconds, frame cache usage, hits, misses and refills. The default playback target is four seconds with a 384 MiB RAM cache. Preview resolution and memory limit the actual buffer. Parallel decoding is optional and defaults on with eight or more available logical processors. Reduce background CPU uses one decoder and caps the frame cache at 96 MiB.
+
+Playback evicts least recently used frames automatically. **Clear playback RAM** pauses and releases cached blocks. The limit applies to cached frames and audio, not the entire application or decoder processes. Playback uses temporary working files and keeps no persistent disk cache. **Clear superseded proxies** is separate and only removes verified old generated proxies. Older revisions may need to regenerate those proxies.
 
 ### Bitrate and file size
 

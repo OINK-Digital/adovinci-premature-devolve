@@ -23,6 +23,21 @@ Expect `arm64` from the first command. The standard Homebrew location is assumed
 
 The script creates a locally signed app and a ZIP in `dist`. Move any previous app out of that folder before repackaging. If Finder launch fails, run `dist/AdoVinci.app/Contents/MacOS/adovinci` from Terminal to see errors. The ad hoc signature is for local development. Public distribution still needs a dependency review, Developer ID signing with the hardened runtime, [Apple notarisation](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) and ticket stapling.
 
+## Recording Studio
+
+The experimental Mac capture path uses FFmpeg's AVFoundation inputs for cameras and displays. Allow camera, microphone and screen recording access when prompted. Individual window capture and playback audio recording are currently Windows-only.
+
+For live capture, Studio looks for a dedicated Python environment in your home folder before using the system interpreter. To prepare it on an Apple Silicon Mac with Python 3 installed, run
+
+```sh
+python3 -m venv "$HOME/.adovinci/studio"
+"$HOME/.adovinci/studio/bin/python3" -m pip install numpy opencv-python-headless onnxruntime
+```
+
+For background removal, copy the [Robust Video Matting model](https://github.com/PeterL1n/RobustVideoMatting/releases/tag/v1.0.0) to `~/.adovinci/models/rvm_mobilenetv3_fp32.onnx`. The Windows setup uses the same file. Its SHA-256 is `88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828`. Start with Fast on CPU. Global shortcuts and DirectML are Windows-only.
+
+Existing Travel projects that include a webcam mask can preview it using FFmpeg alone. Generate masks before packing a trip because the full-resolution originals stay on the desktop. Keep the entire travel folder together and use preview mode until you return the edits.
+
 ## Feature gaps
 
 - Start with CPU H.264. Apple H.264 and HEVC VideoToolbox options exist in the source. Hardware encoding quality, availability and rate control are unverified.

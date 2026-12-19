@@ -4,6 +4,12 @@
 
 This is a Windows development milestone. It does not establish all release criteria in the [brief](brief.md). The repository includes a cross-platform design and local packaging scripts. No frontend, interaction, visual, browser or upload tests were run.
 
+## Recording Studio and playback update
+
+The Windows x64 release compiled and the portable executable matched its SHA-256 hash. A synthetic 30-second recording with a pause produced 900 frames each for the screen, webcam and mask. The worker closed about 0.25 seconds after Stop in that run. This timing excludes the library save step. A separate synthetic project kept an empty sequence until placement, then produced four linked clips. Masked, trimmed and unmasked exports succeeded, including proxy preview and a Travel round trip with the mask.
+
+Live webcam edges, microphone levels, long-session sync, shortcut behaviour and playback under load still need hands-on verification. See [Recording Studio](../README.md#recording-studio) and [Playback and cache](../README.md#playback-and-cache) for setup and controls.
+
 ## Acceptance evidence
 
 | Brief §29 | Current evidence | Remaining verification or work |
@@ -12,7 +18,7 @@ This is a Windows development milestone. It does not establish all release crite
 | Local compilation | Cargo.lock and scripts/package-windows.ps1, scripts/package-macos.sh | Clean-machine Mac build, signing, FFmpeg capabilities and permissions |
 | Transfer between platforms | Synthetic Windows travel test packs and moves a folder, edits camera keys, brings back new WAV and analysis, disconnects travel media and renders with desktop sources. Separate test rejects conflicting desktop edits. | Physical Windows to Mac round trip with an external drive |
 | Original protection | Backend WAV test rejects overwrite and compares bytes, cache test excludes active media | Simulate interruptions and changes to external storage. Fingerprints sample three regions and file size. |
-| Responsive editing | Separate worker for scanning, proxies and rendering. Bounded playback chunks. | Profile large libraries and 8K projects. A cache hit reuses decoded frames. Uncached seeks still launch FFmpeg. The byte limit is 96 MiB or 32 MiB in battery mode, excluding in-flight frames and textures. |
+| Responsive editing | Separate workers for scanning, proxies and rendering. Bounded playback chunks and automatic frame eviction. | Profile large libraries and 8K projects. Uncached seeks still launch FFmpeg. The playback cache defaults to 384 MiB and caps at 96 MiB in reduced CPU mode. In-flight frames, scrub buffers and textures use additional memory. |
 | High-resolution proxy editing | Backend proxy creation and export on a small synthetic MP4 | Measure actual DJI/X4 throughput, battery and memory on both machines |
 | Proxy-only and reconnect | Backend checks proxy-only output, missing-original refusal, reconnection, return undo and redo | Verify an actual away-and-back session. The output pipe pause, resume and cancellation test passed. A synthetic interrupted proxy reused a verified segment and both analysis blocks. Verify closing and reopening in the desktop app. |
 | Native Insta360 | INSV recognition, two-lens synthetic stream projection, LRV lookup, external SDK adapter | Obtain approved MediaSDKTest, test X4 including 8K, verify calibration, metadata, seam quality, horizon and FlowState. Draft projection lacks gyro processing. |

@@ -129,6 +129,17 @@ pub struct Mic {
     pub peak: f32,
     pub writer: Option<Writer>,
     pub error: Option<String>,
+    pub started: Option<std::time::Instant>,
+    pub paused: Option<std::time::Instant>,
+    pub gain: f32,
+    pub mute: bool,
+    pub limit: bool,
+    pub compress: bool,
+    pub gate: bool,
+    pub input_peak: f32,
+    pub monitor: Option<Arc<Mutex<Queue>>>,
+    envelope: f32,
+    monitor_phase: u32,
 }
 pub struct Recorder {
     pub state: Arc<Mutex<Mic>>,
@@ -138,27 +149,129 @@ pub struct Recorder {
 }
 impl Recorder {
     pub fn open(name: &str) -> Result<Self> {
+        Self::device(name, false)
+    }
+    pub fn device(name: &str, desktop: bool) -> Result<Self> {
         let host = cpal::default_host();
-        let device = if name.is_empty() {
+        let device = if desktop {
+            host.default_output_device()
+        } else if name.is_empty() {
             host.default_input_device()
         } else {
             host.input_devices()?
                 .find(|d| d.name().is_ok_and(|n| n == name))
         }
         .context("no input device")?;
-        let config = device.default_input_config()?;
+        let config = if desktop {
+            device.default_output_config()?
+        } else {
+            device.default_input_config()?
+        };
         let cfg: StreamConfig = config.clone().into();
         let state = Arc::new(Mutex::new(Mic::default()));
         let q = state.clone();
         let channels = cfg.channels as usize;
+        let rate = cfg.sample_rate.0;
         let push = move |data: &[f32]| {
             let mut state = q.lock().unwrap();
+            if state.paused.is_some() {
+                return;
+            }
+            // WASAPI loopback can stop sending buffers while the output is silent.
+            if let Some(start) = state.started
+                && let Some(w) = &mut state.writer
+            {
+                let expected = (start.elapsed().as_secs_f64() * rate as f64) as u32;
+                let end = w.duration().saturating_add((data.len() / channels) as u32);
+                let gap = expected.saturating_sub(end);
+                let threshold = if desktop { rate / 25 } else { rate / 10 };
+                if gap > threshold {
+                    for _ in 0..gap {
+                        if let Err(e) = w.write_sample(0f32).and_then(|_| {
+                            if desktop {
+                                w.write_sample(0f32)
+                            } else {
+                                Ok(())
+                            }
+                        }) {
+                            state.error = Some(e.to_string());
+                            return;
+                        }
+                    }
+                } else if end.saturating_sub(expected) > threshold {
+                    return;
+                }
+            }
             state.peak *= 0.9;
+            let factor = if state.mute {
+                0.
+            } else {
+                10f32.powf(state.gain / 20.)
+            };
+            let monitoring = state.monitor.clone();
+            let mut out = monitoring.as_ref().and_then(|q| q.try_lock().ok());
+            let release = (-1. / (0.08 * rate as f32)).exp();
+            let studio = state.started.is_some()
+                || factor != 1.
+                || state.gate
+                || state.compress
+                || state.limit;
+            let mut channel = 0;
+            if !desktop && studio && channels > 1 {
+                channel = (0..channels)
+                    .max_by_key(|i| {
+                        data.iter()
+                            .skip(*i)
+                            .step_by(channels)
+                            .map(|x| x.abs().to_bits())
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+            }
             for frame in data.chunks_exact(channels) {
-                let x = frame.iter().sum::<f32>() / channels as f32;
-                state.peak = state.peak.max(x.abs());
+                let sample = if studio {
+                    frame[channel]
+                } else {
+                    frame.iter().sum::<f32>() / channels as f32
+                };
+                let raw = if desktop {
+                    frame.iter().map(|v| v.abs()).fold(0f32, f32::max)
+                } else {
+                    sample.abs()
+                };
+                state.input_peak = state.input_peak.max(raw);
+                state.envelope = (state.envelope * release).max(raw * factor);
+                let mut mult = factor;
+                if state.gate {
+                    mult *= (state.envelope / 0.008).min(1.).powi(2)
+                }
+                if state.compress && state.envelope > 0.25 {
+                    mult *= (0.25 / state.envelope).powf(0.65)
+                }
+                state.peak = state.peak.max(raw * mult);
+                if state.limit {
+                    mult = mult.min(0.94 / state.envelope.max(0.00001) * factor)
+                }
+                let x = sample * mult;
+                if let Some(q) = &mut out {
+                    state.monitor_phase += 48000;
+                    while state.monitor_phase >= rate {
+                        if q.pcm.len() < 9600 {
+                            q.pcm.extend([x, x])
+                        }
+                        state.monitor_phase -= rate;
+                    }
+                }
                 if let Some(w) = &mut state.writer {
-                    if let Err(e) = w.write_sample(x) {
+                    let written = if desktop {
+                        w.write_sample(frame[0] * mult).and_then(|_| {
+                            w.write_sample(frame.get(1).copied().unwrap_or(frame[0]) * mult)
+                        })
+                    } else {
+                        w.write_sample(x)
+                    };
+                    if let Err(e) = written {
                         state.error = Some(e.to_string());
                         break;
                     }
@@ -190,7 +303,7 @@ impl Recorder {
         Ok(Self {
             state,
             spec: hound::WavSpec {
-                channels: 1,
+                channels: if desktop { 2 } else { 1 },
                 sample_rate: cfg.sample_rate.0,
                 bits_per_sample: 32,
                 sample_format: hound::SampleFormat::Float,
@@ -200,17 +313,45 @@ impl Recorder {
         })
     }
     pub fn begin(&mut self, dir: &Path) -> Result<()> {
+        self.start_file(dir, "Voice", None)
+    }
+    pub fn start_file(
+        &mut self,
+        dir: &Path,
+        label: &str,
+        start: Option<std::time::Instant>,
+    ) -> Result<()> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!("Voice-{}.wav", adovinci::model::uid()));
+        let path = dir.join(format!("{label}-{}.wav", adovinci::model::uid()));
         let file = File::create_new(&path)?;
-        self.state.lock().unwrap().writer =
-            Some(hound::WavWriter::new(BufWriter::new(file), self.spec)?);
+        let mut state = self.state.lock().unwrap();
+        state.writer = Some(hound::WavWriter::new(BufWriter::new(file), self.spec)?);
+        state.started = start;
         self.path = Some(path);
         Ok(())
     }
+    pub fn pause_capture(&self, pause: bool, now: std::time::Instant) {
+        let mut state = self.state.lock().unwrap();
+        if pause {
+            state.paused = Some(now)
+        } else if let Some(p) = state.paused.take()
+            && let Some(start) = &mut state.started
+        {
+            *start += now - p
+        }
+    }
     pub fn finish(&mut self) -> Result<PathBuf> {
         let mut m = self.state.lock().unwrap();
-        let w = m.writer.take().context("no recording")?;
+        let mut w = m.writer.take().context("no recording")?;
+        if let Some(start) = m.started.take() {
+            let end = m.paused.take().unwrap_or_else(std::time::Instant::now);
+            let expected = ((end - start).as_secs_f64() * self.spec.sample_rate as f64) as u32;
+            for _ in
+                0..u64::from(expected.saturating_sub(w.duration())) * u64::from(self.spec.channels)
+            {
+                w.write_sample(0f32)?;
+            }
+        }
         w.finalize()?;
         if let Some(e) = m.error.take() {
             bail!("{e}")

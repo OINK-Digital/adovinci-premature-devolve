@@ -193,6 +193,7 @@ pub(super) fn render_file(
             for source in [
                 &media.path,
                 &media.proxy,
+                &media.matte,
                 &media.sphere,
                 &media.lrv,
                 &media.lens,

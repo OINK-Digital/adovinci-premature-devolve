@@ -170,6 +170,9 @@ pub fn pack(
                 "preview"
             };
             m.proxy = copy_asset(s, &to, &m.proxy, &dir, role, cancel)?;
+            if !m.matte.is_empty() {
+                m.matte = copy_asset(s, &to, &m.matte, &dir, "webcam-mask", cancel)?;
+            }
             m.path = format!("Offline/{}/original", m.id);
         } else {
             let source = s.locate(m, false)?;
@@ -276,6 +279,7 @@ pub fn bring_back(
             m.lens = orig.lens.clone();
             m.lrv = orig.lrv.clone();
             m.proxy = orig.proxy.clone();
+            m.matte = orig.matte.clone();
             m.sphere = orig.sphere.clone();
             m.metadata = orig.metadata.clone();
         } else {
@@ -286,11 +290,17 @@ pub fn bring_back(
                 "bring the new original for {}",
                 m.name
             );
-            m.path = copy_asset(&from, s, &m.path, &dir, "source", cancel)?;
+            let role = if !m.studio_take.is_empty() && m.path.ends_with("Webcam.mkv") {
+                "Webcam"
+            } else {
+                "source"
+            };
+            m.path = copy_asset(&from, s, &m.path, &dir, role, cancel)?;
             for (role, field) in [
                 ("lens", &mut m.lens),
                 ("lrv", &mut m.lrv),
                 ("preview", &mut m.proxy),
+                ("webcam-mask", &mut m.matte),
                 ("sphere", &mut m.sphere),
             ] {
                 if !field.is_empty() {

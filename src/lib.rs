@@ -11,6 +11,7 @@ mod graphics;
 pub mod measure;
 pub mod media;
 pub mod model;
+pub mod recording;
 pub mod processing;
 pub mod render;
 pub mod review;

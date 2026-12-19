@@ -39,6 +39,9 @@ impl Editor {
                         }
                     }
                 });
+            if ui.button("Cache").on_hover_text(self.player.cache_status()).clicked(){
+                self.dialog="Playback and cache".into();
+            }
             ui.toggle_value(&mut self.player.scrub_audio, "Scrub audio")
                 .on_hover_text(format!(
                     "Audition the mix while dragging. {}",
@@ -306,6 +309,24 @@ impl Editor {
         window
             .show(ctx, |ui| match self.dialog.as_str() {
                 "Export" => self.export_ui(ui),
+                "Playback and cache" => {
+                    ui.set_min_width(375.);
+                    label(ui,"PLAYBACK");
+                    ui.label(self.player.cache_status());
+                    let old=self.player.prefs;
+                    ui.add(Slider::new(&mut self.player.prefs.seconds,1..=10).text("Buffer target").suffix(" s"));
+                    ui.add(Slider::new(&mut self.player.prefs.memory,96..=1024).text("Frame cache").suffix(" MiB"));
+                    ui.checkbox(&mut self.player.prefs.parallel,"Decode two blocks in parallel");
+                    ui.small("The buffer shares cached frames. Resolution, speed and available cache space limit how far playback reads ahead.");
+                    if self.p.settings.battery {ui.small("Reduce background CPU limits the cache to 96 MiB and uses one decoder.");}
+                    if old!=self.player.prefs {self.player.invalidate()}
+                    if ui.button("Clear playback RAM").clicked(){self.player.clear_cache()}
+                    ui.small("Least recently used frames are released automatically. Clearing pauses playback and keeps the current picture.");
+                    ui.separator();
+                    label(ui,"PROJECT STORAGE");
+                    ui.small("Playback does not keep a disk cache. Generated proxies are separate. Older project revisions may need to regenerate superseded proxies.");
+                    self.proxy_cleanup(ui);
+                }
                 "Project" => {
                     let mut settings = self.p.settings.clone();
                     let mut title = self.p.title.clone();
@@ -457,7 +478,10 @@ impl Editor {
                 ui.small("Waiting for processing to finish");
             }
         }
-        let clear=ui.button("Clear superseded proxies").on_hover_text("Older revisions may need proxy regeneration. Current media and voiceovers are retained.");
+        self.proxy_cleanup(ui);
+    }
+    fn proxy_cleanup(&mut self,ui:&mut Ui) {
+        let clear=ui.add_enabled(self.job.is_none() && !self.studio.busy(),Button::new("Clear superseded proxies")).on_hover_text("Older revisions may need proxy regeneration. Current media and voiceovers are retained. Wait for active jobs and recording to finish.");
         if clear.clicked() {
             self.status = match self.store.as_ref().unwrap().clear_unused(self.p.revision) {
                 Ok(n) => format!("Freed {:.1} MB", n as f64 / 1e6),

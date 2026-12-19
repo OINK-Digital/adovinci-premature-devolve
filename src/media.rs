@@ -944,6 +944,7 @@ pub(crate) fn clear_generated_proxies<'a>(
             [
                 &asset.path,
                 &asset.proxy,
+                &asset.matte,
                 &asset.sphere,
                 &asset.lens,
                 &asset.lrv,

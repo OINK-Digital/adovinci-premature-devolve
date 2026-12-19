@@ -7,9 +7,32 @@ pub fn uid() -> String {
 }
 pub type Map<T> = BTreeMap<String, T>;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrushStroke {
+    pub mode: i8,
+    pub radius: f32,
+    pub softness: f32,
+    pub points: Vec<[f32;2]>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingPart {
+    pub name: String,
+    pub role: String,
+    pub params: Map<f64>,
+    pub paint: Vec<BrushStroke>,
+    pub effects: Vec<Effect>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Media {
     pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub studio_take: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording: Option<RecordingPart>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub matte: String,
     pub path: String,
     pub proxy: String,
     pub sphere: String,
@@ -143,6 +166,8 @@ pub fn sample(keys: &[Key], f: f64, base: f64) -> f64 {
 #[serde(default, deny_unknown_fields)]
 pub struct Clip {
     pub id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paint: Vec<BrushStroke>,
     pub track: String,
     pub media: String,
     pub start: i64,
@@ -171,6 +196,7 @@ impl Default for Clip {
     fn default() -> Self {
         Self {
             id: uid(),
+            paint: vec![],
             track: "V1".into(),
             media: String::new(),
             start: 0,
@@ -599,6 +625,12 @@ impl Project {
         let v = &op["value"];
         let fps = self.settings.fps;
         match field(op, "op")? {
+            "place_recording" => {
+                let parts=self.recording_parts(&self.asset(id)?.studio_take);
+                let ops=self.place_recording(parts,field(op,"track")?,number(op,"start")?,
+                    op["mode"].as_str().unwrap_or("place"),op["silent"]!=true)?;
+                for operation in ops {self.edit(&operation)?}
+            }
             "brief" => self.brief = serde_json::from_value(v.clone())?,
             "note" => {
                 ensure!(

@@ -231,7 +231,9 @@ impl Editor {
         self.load_assets(ui);
         ui.horizontal_wrapped(|ui| {
             label(ui, "MEDIA LIBRARY");
-            ui.small(format!("{}", self.p.media.len()));
+            let count = self.p.media.iter().filter(|m|m.recording.is_none()).count()
+                + self.p.media.iter().filter(|m|m.recording.is_some()).map(|m|&m.studio_take).collect::<BTreeSet<_>>().len();
+            ui.small(count.to_string());
         });
         ui.horizontal_wrapped(|ui| {
             if ui.button("+ Files").clicked() {
@@ -279,6 +281,7 @@ impl Editor {
                     "Offline",
                     "Spherical",
                     "Audio",
+                    "Recordings",
                 ],
             )
         });
@@ -298,10 +301,22 @@ impl Editor {
                 "Offline" => !s.resolve(&m.path).is_file(),
                 "Spherical" => m.spherical,
                 "Audio" => m.width == 0,
+                "Recordings" => m.recording.is_some(),
                 _ => true,
             };
             filter && m.matches(&query) && self.assets.bin.as_ref().is_none_or(|bin| m.bin == *bin)
         });
+        let mut shown=BTreeSet::new();
+        let mut rows=Vec::new();
+        for m in items {
+            if m.recording.is_none() {rows.push(m);continue}
+            if !shown.insert(&m.studio_take) {continue}
+            let parts=self.p.recording_parts(&m.studio_take);
+            if self.assets.expanded.contains(&m.studio_take) {
+                rows.extend(parts)
+            } else if let Some(first)=parts.first(){rows.push(*first)}
+        }
+        let items=rows;
         let visible: BTreeSet<_> = items.iter().map(|m| m.id.as_str()).collect();
         self.assets
             .selection
@@ -375,7 +390,12 @@ impl Editor {
                         painter.rect_filled(Rect::from_min_size(r.min, vec2(3., r.height())), 2., color);
                     }
                     let mut x = r.left() + 8.;
-                    if !self.assets.list {
+                    let grouped = m.recording.is_some() && !self.assets.expanded.contains(&m.studio_take);
+                    if m.recording.is_some(){
+                        painter.text(pos2(x,r.center().y),Align2::LEFT_CENTER,if grouped {"▶"}else{"▼"},FontId::proportional(15.),MINT);
+                        x+=20.;
+                    }
+                    if !self.assets.list && m.recording.is_none() {
                         let boxr = Rect::from_min_size(pos2(x, r.top() + 6.), vec2(72., 46.));
                         if let Some(t) = self.assets.textures.get(&m.id) {
                             painter.image(
@@ -420,7 +440,9 @@ impl Editor {
                             } else {
                                 ""
                             },
-                            m.name
+                            if let Some(part)=&m.recording {
+                                if grouped {&part.name} else {&part.role}
+                            } else {&m.name}
                         ),
                         FontId::proportional(12.),
                         Color32::WHITE,
@@ -438,7 +460,10 @@ impl Editor {
                         if status == "Offline" { CORAL } else { MINT },
                     );
                     if !self.assets.list {
-                        let info = if self.assets.bin.is_none() && !m.bin.is_empty() {
+                        let info = if let Some(part)=&m.recording {
+                            if grouped {format!("Recording · {} sources",self.p.recording_parts(&m.studio_take).len())}
+                            else {part.name.clone()}
+                        } else if self.assets.bin.is_none() && !m.bin.is_empty() {
                             if m.camera.is_empty() { m.bin.clone() } else { format!("{}  ·  {}", m.bin, m.camera) }
                         } else if m.bin.is_empty() {
                             let source = Path::new(&m.path).parent().and_then(Path::file_name).map(|name| name.to_string_lossy());
@@ -455,6 +480,12 @@ impl Editor {
                             FontId::proportional(11.),
                             DIM,
                         );
+                    }
+                    if m.recording.is_some() && resp.clicked() && resp.interact_pointer_pos().is_some_and(|p|p.x<r.left()+29.) {
+                        if grouped {self.assets.expanded.insert(m.studio_take.clone());}
+                        else {self.assets.expanded.remove(&m.studio_take);}
+                        self.assets.select(self.p.recording_parts(&m.studio_take)[0].id.clone());
+                        continue;
                     }
                     if resp.clicked() {
                         self.selected.clear();
@@ -506,7 +537,11 @@ impl Editor {
                 let id = self.assets.selected.clone();
                 let mut track = self.track.clone();
                 if let Ok(m) = self.p.asset(&id) {
-                    if m.width == 0 {
+                    if m.recording.is_some() {
+                        let kind=if self.chosen_parts(m).iter().any(|p|p.width>0){"video"}else{"audio"};
+                        if !self.p.track(&track).is_ok_and(|t|t.kind==kind&&!t.locked)
+                            && let Some(t)=self.p.tracks.iter().find(|t|t.kind==kind&&!t.locked){track=t.id.clone()}
+                    } else if m.width == 0 {
                         track = "A1".into()
                     } else if self
                         .p
@@ -523,7 +558,7 @@ impl Editor {
             }
         });
         if let Some(id) = preview {
-            if let Ok(q) = self.p.asset(&id).and_then(|m| api::source(&self.p, m)) {
+            if let Ok(q) = self.p.asset(&id).and_then(|m| self.library_source(m)) {
                 self.player.source = Some(q);
                 self.player.invalidate();
                 self.player.seek(0)
@@ -692,7 +727,13 @@ impl Editor {
     }
 
     fn media_action(&mut self, action: MediaAction) {
-        let ids: Vec<_> = self.assets.selection.iter().cloned().collect();
+        let mut ids=self.assets.selection.clone();
+        for id in &self.assets.selection {
+            if let Ok(m)=self.p.asset(id) && m.recording.is_some() && !self.assets.expanded.contains(&m.studio_take) {
+                ids.extend(self.p.recording_parts(&m.studio_take).iter().map(|p|p.id.clone()));
+            }
+        }
+        let ids:Vec<_>=ids.into_iter().collect();
         if ids.is_empty() {
             return;
         }

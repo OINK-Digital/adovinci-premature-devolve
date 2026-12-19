@@ -16,9 +16,12 @@ impl Project {
         if c.link.is_empty() || c.speed == 0. || self.track(&c.track).ok()?.kind != "audio" {
             return None;
         }
+        let take = &self.asset(&c.media).ok()?.studio_take;
         let video = self.clips.iter().find(|x| {
             x.link == c.link
-                && x.media == c.media
+                && (x.media == c.media
+                    || (!take.is_empty()
+                        && self.asset(&x.media).is_ok_and(|m| &m.studio_take == take)))
                 && x.speed == c.speed
                 && self.track(&x.track).is_ok_and(|t| t.kind == "video")
         })?;

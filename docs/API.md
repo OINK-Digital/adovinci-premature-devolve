@@ -106,6 +106,16 @@ Times are integer project frames with exclusive ends. A clip's source is the low
 * Numeric params include x, y, scale, rotation, left, right, top, bottom, anchor_x, anchor_y, flip_x, flip_y, opacity, size, shadow, outline, yaw, pitch, roll, fov, zoom, perspective, gain in dB and pan. Rotations use degrees. Crop and anchors use proportions. Keys use clip-relative frames and outgoing linear, smooth, in, out or hold interpolation.
 * Effects are ordered objects with kind, off, params, keys and optional file for a cube LUT. Kinds include grade, curves, lut, blur, sharpen, vignette, stabilize, eq, compress, limit, normalize and duck. Grade controls include exposure, brightness, contrast, saturation, gamma, vibrance, hue, lift, gain, shadows, highlights, whites, blacks, temperature, tint and RGB offsets rs/gs/bs, rm/gm/bm, rh/gh/bh. Curves take r25 through b75 at 25, 50 and 75 percent. Use amount for blur, sharpening, vignette, LUT strength or EQ gain. EQ also takes hz. Put duck on music clips.
 
+### Place a Recording Studio take
+
+Use `open` to find the media entries for a recording. Components share a `studio_take` ID. Each component's `recording` object includes its library name, role and placement defaults. The webcam's `matte` path points to the separate mask. Use the **media ID of a component** as `id` in `place_recording`.
+
+```json
+{"action":"validate","revision":2,"ops":[{"op":"place_recording","id":"screenMediaId","track":"V1","start":120,"mode":"place"}]}
+```
+
+Replace the example ID and revision with current values. Use `apply` to commit the placement. The editor places the screen and webcam on separate video tracks, routes the microphone and desktop sound to audio tracks, and links the clips for the shortest common duration. It adds tracks if needed. Set `silent` to `true` to omit audio from a video placement. Supported modes are `place`, `insert`, `overwrite` and `append`. Use `start: 0` for an append at the latest occupied end across the chosen lanes.
+
 ## Narrative edit example
 
 Read a compact briefing and use the relevant bins and transcripts to locate footage. Watch and listen before choosing source ranges. Replace the example IDs and revision. Send one compact line per request. Review the proposed sequence continuously, audit and validate the same proposal, then apply only if authorised. The second camera is silent because it has no audio placement. Titles sit above the grade.

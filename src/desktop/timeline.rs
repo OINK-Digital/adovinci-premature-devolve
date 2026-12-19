@@ -397,12 +397,36 @@ impl Editor {
             self.full = !self.full
         }
     }
+    pub(super) fn chosen_parts<'a>(&'a self,m:&'a Media)->Vec<&'a Media>{
+        let mut parts=self.p.recording_parts(&m.studio_take);
+        if self.assets.expanded.contains(&m.studio_take) {
+            let selected=self.assets.selection.contains(&m.id);
+            parts.retain(|p|p.id==m.id || selected && self.assets.selection.contains(&p.id));
+        }
+        parts
+    }
+    pub(super) fn library_source(&self,m:&Media)->Result<Project>{
+        if m.recording.is_none(){return api::source(&self.p,m)}
+        let parts=self.chosen_parts(m);
+        let mut q=Project::default();
+        q.settings=self.p.settings.clone();
+        for part in &parts {
+            q.media.push(Media{after:String::new(),..(*part).clone()})
+        }
+        let track=if parts.iter().any(|p|p.width>0){"V1"}else{"A1"};
+        let ops=q.place_recording(parts,track,0,"place",true)?;
+        q.apply(&ops)
+    }
+    fn placement(&self,m:&Media,track:&str,start:i64)->Result<Vec<Value>> {
+        if m.recording.is_none(){return self.p.place(m,track,start,&self.mode,!self.silent)}
+        self.p.place_recording(self.chosen_parts(m),track,if self.mode=="append"{0}else{start},&self.mode,!self.silent)
+    }
     pub(super) fn place(&mut self, id: &str, track: &str, start: i64) {
         self.sequence();
         let result = self
             .p
             .asset(id)
-            .and_then(|m| self.p.place(m, track, start, &self.mode, !self.silent));
+            .and_then(|m| self.placement(m, track, start));
         match result {
             Ok(ops) => {
                 let id = ops.last().unwrap()["value"]["id"]
@@ -1158,14 +1182,14 @@ impl Editor {
                         (raw + delta).max(0)
                     };
                     guide = if self.mode == "append" { Some(at) } else { g };
-                    let plans = self.p.place(m, &target.id, at, &self.mode, !self.silent);
+                    let plans = self.placement(m, &target.id, at);
                     let valid = plans.is_ok()
                         && !target.locked
-                        && match target.kind.as_str() {
+                        && (m.recording.is_some() || match target.kind.as_str() {
                             "video" => m.width > 0,
                             "audio" => m.audio,
                             _ => false,
-                        };
+                        });
                     if let Ok(plan) = plans {
                         for op in plan {
                             if let Ok(c) = serde_json::from_value::<Clip>(op["value"].clone()) {
