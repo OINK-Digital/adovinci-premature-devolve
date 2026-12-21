@@ -110,13 +110,25 @@ pub fn monitor_frames(
     size: [u32; 2],
     proxy: bool,
     audio: bool,
+    use_native: bool,
     cancel: &Cancel,
 ) -> Result<Frames> {
     let mut result = None;
-    stream_blocks(s, p, start, &[count], size, proxy, audio, cancel, |data| {
-        result = Some(data);
-        true
-    })?;
+    stream_blocks(
+        s,
+        p,
+        start,
+        &[count],
+        size,
+        proxy,
+        audio,
+        use_native,
+        cancel,
+        |data| {
+            result = Some(data);
+            true
+        },
+    )?;
     result.context("Missing monitor frame")
 }
 
@@ -130,6 +142,7 @@ pub fn stream_blocks(
     size: [u32; 2],
     proxy: bool,
     audio: bool,
+    use_native: bool,
     cancel: &Cancel,
     mut send: impl FnMut(Frames) -> bool + Send,
 ) -> Result<()> {
@@ -175,6 +188,7 @@ pub fn stream_blocks(
             "wav",
             start,
             Some(Decode::Cpu),
+            None,
         )?;
         let expected = samples_at(o.end) * 4;
         let raw = preview_rgb(
@@ -187,14 +201,24 @@ pub fn stream_blocks(
     };
     let mut mode = preferred();
     let mut done = 0;
+    let mut try_native = use_native && mode != Decode::Cpu && native::native_available();
     loop {
         cancel.checkpoint()?;
+        let mut session = if try_native {
+            native::open(s, p, &o, start, dir.path(), true, cancel).ok()
+        } else {
+            None
+        };
         let mut c = ff();
         c.current_dir(dir.path()).args([
             "-filter_complex_threads",
             if p.settings.battery { "2" } else { "4" },
         ]);
-        let inputs = make_graph(s, p, &o, dir.path(), &mut c, "png", start, Some(mode))?;
+        let inputs = if let Some(run) = &session {
+            run.inputs.clone()
+        } else {
+            make_graph(s, p, &o, dir.path(), &mut c, "png", start, Some(mode), None)?
+        };
         let scaled = c.get_args().any(|arg| arg == "-hwaccel_output_format");
         c.args([
             "-pix_fmt",
@@ -206,7 +230,7 @@ pub fn stream_blocks(
             "pipe:1",
         ]);
         let size = [width as usize, height as usize];
-        let result = preview_pipe(&mut c, cancel, |mut pipe| {
+        let mut collect = |reader: &mut dyn FnMut(&mut [u8]) -> Result<()>| -> Result<Frames> {
             let mut at = o.start;
             loop {
                 let count = counts[done] as usize;
@@ -216,8 +240,8 @@ pub fn stream_blocks(
                     .context("Monitor buffer too large")?;
                 let mut rgb = Vec::new();
                 rgb.try_reserve_exact(bytes)?;
-                pipe.by_ref().take(bytes as u64).read_to_end(&mut rgb)?;
-                ensure!(rgb.len() == bytes, "Incomplete monitor picture at {at}");
+                rgb.resize(bytes, 0);
+                reader(&mut rgb)?;
                 let samples = if audio {
                     pcm[4 * samples_at(at)..4 * samples_at(end)]
                         .chunks_exact(4)
@@ -235,7 +259,6 @@ pub fn stream_blocks(
                     count,
                 };
                 if end == o.end {
-                    ensure!(pipe.read(&mut [0])? == 0, "Extra monitor picture");
                     return Ok(data);
                 }
                 cancel.checkpoint()?;
@@ -243,12 +266,35 @@ pub fn stream_blocks(
                 done += 1;
                 at = end;
             }
-        });
+        };
+        let result = if let Some(run) = &mut session {
+            let stride = size[0] * size[1] * 3;
+            collect(&mut |buf| {
+                for frame in buf.chunks_exact_mut(stride) {
+                    run.next(frame)?;
+                }
+                Ok(())
+            })
+            .and_then(|last| {
+                run.finish()?;
+                Ok(last)
+            })
+        } else {
+            preview_pipe(&mut c, cancel, |mut pipe| {
+                let last = collect(&mut |buf| Ok(pipe.read_exact(buf)?))?;
+                ensure!(pipe.read(&mut [0])? == 0, "Extra monitor picture");
+                Ok(last)
+            })
+        };
         cancel.checkpoint()?;
         match result {
             Ok(last) => {
                 ensure!(send(last), "Monitor closed");
                 return Ok(());
+            }
+            Err(_) if session.is_some() => {
+                try_native = false;
+                o.start = start + counts[..done].iter().sum::<i64>();
             }
             Err(err) if mode == Decode::Cpu || inputs.iter().all(|i| i.still) => return Err(err),
             Err(_) => {

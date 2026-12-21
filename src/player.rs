@@ -74,6 +74,8 @@ impl PlaybackSettings {
 pub struct PlaybackSettings {
     pub width: u32,
     pub quality: Quality,
+    pub native_source: bool,
+    pub native_graph: bool,
     pub proxy: bool,
     pub scrub_audio: bool,
     pub startup: usize,
@@ -86,6 +88,8 @@ impl Default for PlaybackSettings {
         Self {
             width: 640,
             quality: Quality::Fixed,
+            native_source: true,
+            native_graph: true,
             proxy: true,
             scrub_audio: true,
             startup: 1,
@@ -113,6 +117,8 @@ pub struct Player {
     pub frame: i64,
     pub rate: f64,
     pub repeat: bool,
+    pub native_picture: Option<(TextureId, [u32; 2])>,
+    pub native_status: String,
     pub texture: Option<TextureHandle>,
     picture: Option<(Arc<Frames>, usize)>,
     pub size: [usize; 2],
@@ -165,6 +171,8 @@ impl Player {
             rate: 1.,
             repeat: false,
             texture: None,
+            native_picture: None,
+            native_status: String::new(),
             picture: None,
             size: [0; 2],
             error: String::new(),
@@ -222,6 +230,7 @@ impl Player {
         )
     }
     pub fn clear_picture(&mut self) {
+        self.native_picture = None;
         self.texture = None;
         self.picture = None;
         self.size = [0; 2];
@@ -380,6 +389,7 @@ impl Player {
             self.until = if reverse { a } else { b };
             let at = self.frame;
             let proxy = self.prefs.proxies();
+            let use_native = self.prefs.native_graph;
             let chunk = if play { monitor_chunk(&q, size) } else { 1 };
             let [w, h] = size;
             let bytes =
@@ -495,6 +505,7 @@ impl Player {
                                     size,
                                     proxy,
                                     play,
+                                    use_native,
                                     &cancel,
                                     |data| {
                                         if cancel.cancelled() {
@@ -672,7 +683,16 @@ impl Player {
         let (rect, response) =
             ui.allocate_exact_size(size.max(vec2(1., 1.)), Sense::click_and_drag());
         ui.painter().rect_filled(rect, 4., Color32::BLACK);
-        if let Some(t) = &self.texture {
+        if let Some((id, [w, h])) = self.native_picture {
+            let pixels = vec2(w as f32, h as f32);
+            let fit = pixels * (rect.width() / pixels.x).min(rect.height() / pixels.y);
+            ui.painter().image(
+                id,
+                Rect::from_center_size(rect.center(), fit),
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        } else if let Some(t) = &self.texture {
             let fit = t.size_vec2()
                 * (rect.width() / t.size_vec2().x).min(rect.height() / t.size_vec2().y);
             ui.painter().image(
@@ -761,6 +781,7 @@ impl Player {
         let ctx = ctx.clone();
         let size = self.prefs.dimensions(&project, self.source.is_some());
         let proxy = self.prefs.proxies();
+        let use_native = self.prefs.native_graph;
         let (tx, requests) = mpsc::channel::<Request>();
         let (result, rx) = mpsc::sync_channel(1);
         let last = Request {
@@ -809,6 +830,7 @@ impl Player {
                         size,
                         proxy,
                         request.sound,
+                        use_native,
                         &token,
                     )
                     .map(|block| {

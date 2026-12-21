@@ -240,11 +240,14 @@ impl Editor {
                     .monospace()
                     .color(DIM),
             );
-            if !compact && self.player.speaker.is_some() {
+            if !compact && self.player.native_picture.is_some() {
+                ui.small(&self.player.native_status);
+            } else if !compact && self.player.speaker.is_some() {
                 ui.add_space(6.);
                 meter(ui, self.player.level);
             }
-            if self.player.speaker.is_none()
+            if self.player.native_picture.is_none()
+                && self.player.speaker.is_none()
                 && ui
                     .button(RichText::new("Reconnect audio").color(CORAL))
                     .on_hover_text(&self.player.audio_error)

@@ -119,6 +119,7 @@ pub struct Editor {
     recovery: Option<Store>,
     p: Project,
     player: Player,
+    native: Option<crate::native::Native>,
     assets: Assets,
     voice: Voice,
     studio: studio::Studio,
@@ -194,6 +195,7 @@ impl Editor {
             recovery: None,
             p: Project::default(),
             player: Player::default(),
+            native: None,
             assets: Assets::default(),
             studio: studio::Studio::restore(cc.storage),
             mask_editor:None,
@@ -251,6 +253,13 @@ impl Editor {
             mark: 0,
         };
         e.player.prefs=cc.storage.and_then(|s|eframe::get_value(s,"playback_settings")).unwrap_or_default();
+        match crate::native::Native::new(cc) {
+            Ok(native) => {
+                e.native=Some(native);
+                e.player.native_status="libmpv ready".into();
+            }
+            Err(err) => e.player.native_status=format!("FFmpeg fallback · {err}"),
+        }
         if let Some(file) = file {
             e.open(file, false)
         }
@@ -667,8 +676,8 @@ impl Editor {
                             .map(|m| format!("  /  {}", export::file_size(m.len() as f64)))
                             .unwrap_or_default();
                         Ok(Msg::Done(format!(
-                            "Export complete 100%{}  /  {}",
-                            size,
+                            "Export complete 100%{}{}  /  {}",
+                            size, cancel.video_runs(),
                             path.display()
                         )))
                     }
@@ -821,7 +830,15 @@ impl eframe::App for Editor {
             eframe::set_value(s, "monitor", &p)
         }
     }
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.native.take();
+    }
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if !self.player.playing && let Some(native)=self.native.as_mut() && native.active() {
+            native.stop();
+            self.player.native_picture=None;
+            if !self.player.scrubbing() { self.player.dirty=true; }
+        }
         ctx.request_repaint_after(Duration::from_millis(200));
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.studio.busy() {
@@ -936,7 +953,25 @@ impl eframe::App for Editor {
         self.update_camera(ctx);
         self.shortcuts(ctx);
         self.record_tick(ctx);
-        self.player.tick(ctx, self.store.as_ref().unwrap(), &self.p, self.camera.as_ref().map(|g| &g.clip));
+        let store=self.store.as_ref().unwrap();
+        let direct = self.native.as_mut().map(|native| {
+            native.drive(
+                &mut self.player,
+                store,
+                ctx,
+                frame,
+                self.scope == "Picture" && self.camera.is_none(),
+            )
+        });
+        if let Some(Err(err)) = &direct {
+            self.native.take();
+            self.player.native_status=format!("FFmpeg fallback · {err}");
+            self.player.native_picture=None;
+            self.player.invalidate();
+        }
+        if !matches!(direct, Some(Ok(true))) {
+            self.player.tick(ctx,store,&self.p,self.camera.as_ref().map(|g| &g.clip));
+        }
         TopBottomPanel::bottom("sequence")
             .resizable(true)
             .default_height(290.)
@@ -1039,6 +1074,8 @@ impl Editor {
                 .show();
             return false;
         }
+        if let Some(native)=self.native.as_mut(){native.stop();}
+        self.player.native_picture=None;
         self.player.shutdown();
         if let Some(j) = self.job.take() {
             self.jobs.push_front(j.task.clone());

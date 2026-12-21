@@ -569,6 +569,10 @@ impl Editor {
         ui.collapsing("Advanced settings", |ui| {
             if video || still {
                 ui.checkbox(&mut o.hw_decode, "Try hardware decoding");
+                if video {
+                    ui.add_enabled(native_available(),Checkbox::new(&mut o.native_video,"Experimental native video renderer"))
+                        .on_hover_text("Use the monitor’s native FFmpeg graph and libplacebo scaling where supported. Other sections use standard export.");
+                }
             }
             if !still {
                 ui.horizontal(|ui| {

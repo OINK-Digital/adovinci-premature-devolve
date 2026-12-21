@@ -258,6 +258,8 @@ pub struct Control {
     paused: AtomicBool,
     basis_points: AtomicU32,
     restored: AtomicU32,
+    native_runs: AtomicU32,
+    fallback_runs: AtomicU32,
 }
 pub type Cancel = Arc<Control>;
 impl Control {
@@ -278,6 +280,23 @@ impl Control {
             (fraction * 10000.).clamp(0., 9999.) as u32,
             Ordering::Relaxed,
         );
+    }
+    pub(crate) fn record_video_run(&self, native: bool) {
+        let count = if native {
+            &self.native_runs
+        } else {
+            &self.fallback_runs
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn video_runs(&self) -> String {
+        let n = self.native_runs.load(Ordering::Relaxed);
+        let f = self.fallback_runs.load(Ordering::Relaxed);
+        if n + f == 0 {
+            String::new()
+        } else {
+            format!(" · {n} native sections · {f} standard sections")
+        }
     }
     pub fn restored(&self) -> u32 {
         self.restored.load(Ordering::Relaxed)
@@ -363,7 +382,7 @@ pub(crate) fn preview_pipe<T: Send>(
     })
 }
 
-fn wait_for_command(
+pub(crate) fn wait_for_command(
     mut child: std::process::Child,
     mut f: File,
     cancel: &Cancel,

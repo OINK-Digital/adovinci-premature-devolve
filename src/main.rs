@@ -1,4 +1,5 @@
 mod agent;
+mod native;
 mod desktop;
 mod player;
 mod sound;

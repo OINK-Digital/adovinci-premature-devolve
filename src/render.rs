@@ -19,6 +19,7 @@ pub struct Output {
     pub kbps: u32,
     pub rate: u32,
     pub hw_decode: bool,
+    pub native_video: bool,
 }
 impl Default for Output {
     fn default() -> Self {
@@ -37,6 +38,7 @@ impl Default for Output {
             kbps: 256,
             rate: 48000,
             hw_decode: false,
+            native_video: false,
         }
     }
 }
@@ -297,6 +299,8 @@ pub fn sample_span(start: i64, end: i64, fps: f64, rate: f64) -> i64 {
     at(end) - at(start)
 }
 
+mod native;
+pub use native::native_available;
 mod playback;
 pub use playback::{monitor_frames, stream_blocks};
 
@@ -309,7 +313,7 @@ fn graph(
     mode: &str,
     origin: i64,
 ) -> Result<Vec<PictureInput>> {
-    make_graph(s, p, o, dir, c, mode, origin, None)
+    make_graph(s, p, o, dir, c, mode, origin, None, None)
 }
 
 fn make_graph(
@@ -321,6 +325,7 @@ fn make_graph(
     mode: &str,
     origin: i64,
     monitor: Option<playback::Decode>,
+    mut plan: Option<&mut native::Plan>,
 ) -> Result<Vec<PictureInput>> {
     let mut inputs = Vec::new();
     let fps = p.settings.fps;
@@ -486,6 +491,9 @@ fn make_graph(
                 } else {
                     d * speed
                 };
+                if let Some(native) = plan.as_deref_mut() {
+                    native.times.push((seek, take));
+                }
                 c.args(["-t", &take.to_string(), "-i"]).arg(path);
                 let idx = input;
                 input += 1;
@@ -762,6 +770,20 @@ fn make_graph(
                         m.width as f64 / m.height.max(1) as f64
                     };
                     crop_aspect = Some(format!("({aspect}*(1-{l}-{r})/(1-{u}-{b}))"));
+                } else if let Some(native) = plan.as_deref_mut()
+                    && native::scaler_enabled()
+                    && !proxy
+                    && playback::can_scale(m, x, w, h)
+                {
+                    native.scaled = true;
+                    let ten = m.metadata["streams"]
+                        .as_array()
+                        .and_then(|a| a.iter().find(|v| v["codec_type"] == "video"))
+                        .is_some_and(|v| v["pix_fmt"] == "yuv420p10le");
+                    let fmt = if ten { "yuv420p10le" } else { "yuv420p" };
+                    f += &format!(
+                        ",libplacebo=w={w}:h={h}:format={fmt}:downscaler=mitchell,setsar=1,format={pixel_format}"
+                    );
                 } else {
                     let [l, r, u, b] = margins.map(|k| param(k, 0.).clamp(0., 0.49));
                     f += &format!(
@@ -948,6 +970,10 @@ fn make_graph(
         ));
     }
     let filters = lines.join(";\n");
+    if let Some(native) = plan {
+        native.graph = filters;
+        return Ok(inputs);
+    }
     if monitor.is_some()
         && filters.len() <= 8192
         && c.get_args().map(|a| a.len() + 3).sum::<usize>() < 16000
@@ -1300,24 +1326,53 @@ pub fn export(
                 }
             };
             let mut last = a as f64;
-            run_with_tick(&mut c, cancel, || {
-                let seconds = (b - a) as f64 / p.settings.fps;
-                let encoded = encoder_progress(&report, (!sound).then_some(count), seconds);
-                let submitted = frames_in.as_ref().and_then(|file| {
-                    // FFmpeg numbers submitted frames from zero.
-                    encoder_progress(file, Some(count), seconds)
-                        .map(|v| (v + 1. / count.max(1) as f64).min(1.))
-                });
-                if let Some(fraction) = encoded.into_iter().chain(submitted).reduce(f64::max) {
-                    let frame = a as f64 + fraction * (b - a) as f64;
-                    if frame > last {
-                        // Only advance to the next pass once the encoder exits successfully.
-                        let limit = if sound { audio_weight } else { 0.95 };
-                        progress(weight(frame).min(limit - 0.0001));
-                        last = frame;
+            let native_name = format!("native-{name}");
+            let native_result = if pass == "video" && o.native_video && count > 0 {
+                let result = native::encode(
+                    s,
+                    p,
+                    &chunk,
+                    o.start,
+                    dir,
+                    &native_name,
+                    count,
+                    cancel,
+                    |n| {
+                        last = a as f64 + (b - a) as f64 * n as f64 / count as f64;
+                        progress(weight(last).min(0.9499));
+                    },
+                );
+                cancel.checkpoint()?;
+                result.is_ok()
+            } else {
+                false
+            };
+            if pass == "video" && o.native_video {
+                cancel.record_video_run(native_result);
+            }
+            let name = if native_result {
+                native_name
+            } else {
+                run_with_tick(&mut c, cancel, || {
+                    let seconds = (b - a) as f64 / p.settings.fps;
+                    let encoded = encoder_progress(&report, (!sound).then_some(count), seconds);
+                    let submitted = frames_in.as_ref().and_then(|file| {
+                        // FFmpeg numbers submitted frames from zero.
+                        encoder_progress(file, Some(count), seconds)
+                            .map(|v| (v + 1. / count.max(1) as f64).min(1.))
+                    });
+                    if let Some(fraction) = encoded.into_iter().chain(submitted).reduce(f64::max) {
+                        let frame = a as f64 + fraction * (b - a) as f64;
+                        if frame > last {
+                            // Only advance to the next pass once the encoder exits successfully.
+                            let limit = if sound { audio_weight } else { 0.95 };
+                            progress(weight(frame).min(limit - 0.0001));
+                            last = frame;
+                        }
                     }
-                }
-            })?;
+                })?;
+                name
+            };
             if sound {
                 files.push(format!("file '{name}'"));
             } else {
@@ -1426,7 +1481,7 @@ pub fn monitor_width(p: &Project, edge: u32) -> u32 {
 pub fn playback_chunk(p: &Project, width: u32) -> i64 {
     monitor_chunk(p, preview_size(p, width))
 }
-pub fn monitor_chunk(p: &Project, [w,h]: [u32;2]) -> i64 {
+pub fn monitor_chunk(p: &Project, [w, h]: [u32; 2]) -> i64 {
     let bytes_per_frame = w as i64 * h as i64 * 3;
     let cap = if p.settings.battery { 12 } else { 32 } * 1024 * 1024;
     ((p.settings.fps * 0.8).ceil().clamp(4., 48.) as i64).min((cap / bytes_per_frame).max(1))

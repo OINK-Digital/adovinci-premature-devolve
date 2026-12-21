@@ -287,6 +287,11 @@ impl Editor {
             ui.checkbox(&mut prefs.proxy, "Use available proxies")
                 .on_hover_text("Uses originals until proxies are ready. Turn off for originals only. Raw INSV then requires a full spherical stitch.");
         }
+        ui.checkbox(&mut prefs.native_source, "Direct media playback with libmpv")
+            .on_hover_text("Play single unedited source files directly. Scopes, scrubbing and the timeline use the editor renderer.");
+        ui.small(&self.player.native_status);
+        ui.add_enabled(native_available(),Checkbox::new(&mut prefs.native_graph,"Native FFmpeg timeline and libplacebo scaling"))
+            .on_hover_text("Use the in-process renderer for compatible clips. Stills, masks and unsupported graphs fall back automatically.");
         ui.checkbox(&mut prefs.scrub_audio, "Play audio while scrubbing")
             .on_hover_text(&self.player.scrub_info);
         ui.separator();
@@ -303,7 +308,7 @@ impl Editor {
         }
         if old != prefs {
             self.player.prefs = prefs;
-            if old.quality != prefs.quality || old.width != prefs.width || old.proxy != prefs.proxy || old.memory != prefs.memory {
+            if old.native_graph != prefs.native_graph || old.native_source != prefs.native_source || old.quality != prefs.quality || old.width != prefs.width || old.proxy != prefs.proxy || old.memory != prefs.memory {
                 self.player.invalidate();
             } else if self.player.playing
                 && (old.seconds != prefs.seconds || old.startup != prefs.startup || old.parallel != prefs.parallel)

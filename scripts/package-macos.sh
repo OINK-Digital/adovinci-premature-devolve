@@ -33,6 +33,14 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 <key>NSMicrophoneUsageDescription</key><string>Record commentary into your current editing project.</string>
 </dict></plist>
 PLIST
+# Optional native playback libraries use Homebrew on the experimental Mac build.
+if command -v brew >/dev/null && sdk=$(brew --prefix ffmpeg-full) && [[ -f "$sdk/include/libavfilter/avfilter.h" ]]; then
+    mkdir -p "$app/Contents/Frameworks"
+    clang++ -std=c++17 -O2 -dynamiclib -fvisibility=hidden native/video.cpp \
+        -I"$sdk/include" -L"$sdk/lib" -lavformat -lavcodec -lavfilter -lavutil \
+        -o "$app/Contents/Frameworks/ado-video.dylib"
+    codesign --force --sign - "$app/Contents/Frameworks/ado-video.dylib"
+fi
 codesign --force --sign - "$app"
 ditto -c -k --keepParent "$app" dist/AdoVinci-macos-arm64.zip
 echo "$app"

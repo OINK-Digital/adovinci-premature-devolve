@@ -50,6 +50,7 @@ dependencies = [
  "fs2",
  "hound",
  "image",
+ "libloading",
  "pathdiff",
  "rfd",
  "serde",

@@ -11,6 +11,16 @@ The AdoVinci licence applies to the project's own work. Dependencies, fonts, mod
 - Optional Windows graphics use Node.js, React, Remotion and a local Chromium browser. Check [Remotion's licence and eligibility rules](https://www.remotion.dev/pricing) before installing. Some organisations need a paid licence. The editor's licence does not cover this runtime.
 - Obtain the [Insta360 Media SDK](https://www.insta360.com/sdk/apply) directly from the vendor if needed. No SDK, camera profiles, third-party LUT collection or user footage is included.
 
+## Experimental native video dependencies
+
+The optional Windows runtime is staged locally by scripts/native-windows.ps1.
+It uses [libmpv 0.42.0](https://github.com/mpv-player/mpv/releases/tag/v0.42.0)
+and the [FFmpeg 8.1.4 shared build](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-21-12-44)
+with libplacebo. The script selects the upstream LGPL variants and copies their
+licence files alongside the DLLs. The repository contains the source of the
+AdoVinci bridge. Review upstream notices, corresponding sources and the
+specific linked dependencies before any redistribution.
+
 ## Before publishing a binary
 
 1. Review the exact target's locked dependencies, embedded fonts, Rust runtime and any native libraries. Refresh notices when versions or targets change. Apple Silicon needs its own inventory.
