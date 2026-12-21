@@ -1,19 +1,129 @@
 use super::*;
+use super::transport::{icon, Icon, quality};
+use crate::player::Quality;
+fn proxy_task(task: &Task, media: &str) -> bool {
+    matches!(task, Task::Process(id, kind) if id == media && Task::label(kind) == "Proxy")
+}
+
 impl Editor {
+    fn smooth_playback(&mut self, ui: &mut Ui) {
+        if !ui.button("Smooth playback")
+            .on_hover_text("Use a 320 px preview, buffer 3 seconds and read up to 8 seconds ahead. Queue missing proxies for visible video clips, starting here. Jobs run while playback is stopped. Export quality stays the same.")
+            .clicked()
+        {
+            return;
+        }
+        let prefs = &mut self.player.prefs;
+        let old = *prefs;
+        prefs.width = 320;
+        prefs.quality = Quality::Fixed;
+        prefs.proxy = true;
+        prefs.seconds = 8;
+        prefs.startup = 3;
+        if old.quality != prefs.quality || old.width != prefs.width || !old.proxy {
+            self.player.invalidate();
+        } else if self.player.playing && self.player.prefs != old {
+            self.player.dirty = true;
+        }
+
+        let Some(store) = &self.store else { return };
+        let project = self.player.source.as_ref().unwrap_or(&self.p);
+        let at = self.player.frame;
+        let mut clips: Vec<_> = project.clips.iter().filter(|c| {
+            !c.disabled && project.track(&c.track).is_ok_and(|t| t.kind == "video" && !t.hidden)
+        }).collect();
+        clips.sort_by_key(|c| (c.end() <= at, c.start.max(at)));
+        let mut seen = std::collections::HashSet::new();
+        let mut priority = Vec::new();
+        let mut offline = 0;
+        for clip in clips {
+            let id = &clip.media;
+            if !seen.insert(id) || self.job.as_ref().is_some_and(|j| proxy_task(&j.task, id)) {
+                continue;
+            }
+            let Ok(m) = self.p.asset(id) else { continue };
+            if m.still || m.width == 0 || store.resolve(&m.proxy).is_file() {
+                continue;
+            }
+            if let Some(i) = self.jobs.iter().position(|task| proxy_task(task, id)) {
+                // Keep explicit rebuild and spherical draft requests intact.
+                priority.push(self.jobs.remove(i).unwrap());
+            } else if store.locate(m, false).is_ok() || (m.raw && store.resolve(&m.path).is_file()) {
+                priority.push(Task::Process(id.clone(), "Proxy".into()));
+            } else {
+                offline += 1;
+            }
+        }
+        let count = priority.len();
+        for task in priority.into_iter().rev() {
+            self.jobs.push_front(task);
+        }
+        self.last_queue = None;
+        self.status = format!("Smooth playback · {count} proxy jobs queued · {offline} offline");
+    }
+
+    fn preview_source(&self, ui: &mut Ui) {
+        let player = &self.player;
+        if !player.prefs.proxies() || player.original_ids.is_empty() {
+            ui.colored_label(MINT, player.input_label).on_hover_text(&player.input_paths);
+            return;
+        }
+        let running = |id: &str| self.job.as_ref().is_some_and(|j| proxy_task(&j.task, id));
+        let reason = if player.original_ids.iter().any(|id| {
+            !running(id) && !self.jobs.iter().any(|task| proxy_task(task, id))
+        }) {
+            "proxy unavailable"
+        } else if self.paused {
+            "jobs paused"
+        } else if player.playing || player.scrubbing() {
+            "proxy waits for pause"
+        } else if player.original_ids.iter().any(|id| running(id)) {
+            "creating proxy"
+        } else {
+            "proxy queued"
+        };
+        ui.colored_label(CORAL, format!("{} · {reason}", player.input_label))
+            .on_hover_text(format!("Smooth playback queues missing proxies. Check Jobs for progress or errors.\n{}", player.input_paths));
+    }
+
     pub(super) fn preview(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
             if self.player.source.is_some() {
-                if ui.button("← Sequence").clicked() {
-                    self.sequence()
-                }
+                if icon(ui, Icon::Back, "Return to sequence", false) { self.sequence() }
                 label(ui, "SOURCE")
             } else {
                 label(ui, "PROGRAM")
             }
-            if ui.toggle_value(&mut self.player.proxy, "Prefer proxies")
-                .on_hover_text("Use a linked proxy when available. Hover the source status to see the files in this frame.")
-                .changed() {
-                self.player.invalidate()
+            let old = self.player.prefs;
+            let source = self.player.source.is_some();
+            let project = self.player.source.as_ref().unwrap_or(&self.p);
+            quality(ui, &mut self.player.prefs, project, source);
+            let [w,h] = self.player.prefs.dimensions(project,source);
+            if self.player.prefs != old { self.player.invalidate(); }
+            if ui.max_rect().width() > 560. {
+                ui.small(format!("{w} × {h}"));
+            }
+            ComboBox::from_id_salt("scope").width(98.).selected_text(&self.scope)
+                .show_ui(ui, |ui| {
+                    for name in ["Picture","Histogram","Waveform","RGB parade","Vectorscope"] {
+                        ui.selectable_value(&mut self.scope,name.to_owned(),name);
+                    }
+                });
+            if icon(ui, Icon::Detach, if self.detach {"Dock monitor"} else {"Detach monitor"},self.detach) {
+                self.detach = !self.detach;
+                self.full = false;
+            }
+            if icon(ui, Icon::Expand, if self.full {"Exit fullscreen"} else {"Fullscreen"},self.full) {
+                self.detach = true;
+                self.full = !self.full;
+            }
+            if icon(ui, Icon::Settings, "Playback settings and Smooth playback", false) {
+                self.dialog = "Settings".into();
+                self.project_settings = false;
+            }
+            if self.player.error.contains("needs a full spherical stitch") {
+                ui.colored_label(CORAL, "Full stitch needed").on_hover_text(&self.player.error);
             }
             if !self.player.error.is_empty() {
                 if ui.button(RichText::new("Retry preview").color(CORAL)).on_hover_text(&self.player.error).clicked() {
@@ -23,49 +133,10 @@ impl Editor {
                 ui.spinner();
                 ui.small(if self.player.playing {"Buffering"} else {"Loading"});
             } else if !self.player.input_label.is_empty() {
-                let fallback = self.player.proxy && self.player.input_label != "Using proxies";
-                ui.colored_label(if fallback {CORAL} else {MINT}, self.player.input_label)
-                    .on_hover_text(&self.player.input_paths);
+                self.preview_source(ui);
             }
-            ComboBox::from_id_salt("quality")
-                .selected_text(format!("{} px long edge", self.player.width))
-                .show_ui(ui, |ui| {
-                    for n in [320, 480, 640, 960, 1280] {
-                        if ui
-                            .selectable_value(&mut self.player.width, n, n.to_string())
-                            .changed()
-                        {
-                            self.player.dirty = true
-                        }
-                    }
-                });
-            if ui.button("Cache").on_hover_text(self.player.cache_status()).clicked(){
-                self.dialog="Playback and cache".into();
-            }
-            ui.toggle_value(&mut self.player.scrub_audio, "Scrub audio")
-                .on_hover_text(format!(
-                    "Audition the mix while dragging. {}",
-                    self.player.scrub_info
-                ));
-            ui.toggle_value(&mut self.detach, "Detach");
-            if ui.button("Full").clicked() {
-                self.detach = true;
-                self.full = !self.full
-            }
-            combo(
-                ui,
-                "scope",
-                &mut self.scope,
-                &[
-                    "Picture",
-                    "Histogram",
-                    "Waveform",
-                    "RGB parade",
-                    "Vectorscope",
-                ],
-            );
         });
-        let area = vec2(ui.available_width(), (ui.available_height() - 72.).max(10.));
+        let area = vec2(ui.available_width(), (ui.available_height() - if ui.available_width() < 270. { 128. } else { 92. }).max(10.));
         if self.detach && self.display_poll.elapsed() > Duration::from_secs(2) {
             self.display_poll = Instant::now();
             if let Ok(screens) = display_info::DisplayInfo::all() {
@@ -123,13 +194,11 @@ impl Editor {
                     CentralPanel::default()
                         .frame(Frame::NONE.fill(Color32::BLACK))
                         .show(ctx, |ui| {
-                            if self
-                                .player
-                                .monitor(ui, ui.available_size())
-                                .double_clicked()
-                            {
+                            let response = self.player.monitor(ui, ui.available_size());
+                            if response.double_clicked() {
                                 self.full = !self.full
                             }
+                            self.camera_input(ui, response);
                         });
                 });
         }
@@ -141,54 +210,7 @@ impl Editor {
                 self.detach = true;
                 self.full = true
             }
-            let drag_id = response.id.with("orientation");
-            if response.dragged() {
-                ui.data_mut(|d| {
-                    let sum =
-                        d.get_temp::<Vec2>(drag_id).unwrap_or_default() + response.drag_motion();
-                    d.insert_temp(drag_id, sum);
-                });
-            }
-            if response.drag_stopped() {
-                if let Some(c) = self
-                    .selected
-                    .first()
-                    .and_then(|id| self.p.index(id).ok())
-                    .map(|i| &self.p.clips[i])
-                {
-                    if self.p.asset(&c.media).is_ok_and(|m| m.spherical) {
-                        let mut params = c.params.clone();
-                        let delta = ui
-                            .data_mut(|d| d.remove_temp::<Vec2>(drag_id))
-                            .unwrap_or_default();
-                        let mut keys = c.keys.clone();
-                        let frame = (self.player.frame - c.start).clamp(0, c.len - 1);
-                        for (name, change) in [
-                            ("yaw", -delta.x as f64 * 0.3),
-                            ("pitch", delta.y as f64 * 0.3),
-                        ] {
-                            let mut value = c.at(name, frame as f64, 0.) + change;
-                            if name == "pitch" {
-                                value = value.clamp(-90., 90.)
-                            }
-                            if let Some(list) = keys.get_mut(name).filter(|v| !v.is_empty()) {
-                                list.retain(|k| k.frame != frame);
-                                list.push(adovinci::model::Key {
-                                    frame,
-                                    value,
-                                    ease: self.ease.clone(),
-                                });
-                                list.sort_by_key(|k| k.frame);
-                            } else {
-                                params.insert(name.into(), value);
-                            }
-                        }
-                        self.edit(
-                            json!({"op":"clip","id":c.id,"value":{"params":params,"keys":keys}}),
-                        )
-                    }
-                }
-            }
+            self.camera_input(ui, response);
         } else {
             ui.allocate_ui(area, |ui| {
                 ui.centered_and_justified(|ui| {
@@ -196,60 +218,7 @@ impl Editor {
                 });
             });
         }
-        let q = self.player.source.as_ref().unwrap_or(&self.p);
-        let end = q.end().max(1);
-        let fps = q.settings.fps;
-        let mut frame = self.player.frame;
-        ui.spacing_mut().slider_width = ui.available_width() - 8.;
-        let slider = ui.add(Slider::new(&mut frame, 0..=end - 1).show_value(false));
-        if slider.changed() {
-            if slider.dragged() {
-                self.player
-                    .scrub_to(ui.ctx(), self.store.as_ref().unwrap(), &self.p, frame)
-            } else {
-                self.player.seek(frame)
-            }
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.monospace(tc(frame, fps));
-            if ui.button("◀").clicked() {
-                self.player.seek(frame - 1)
-            }
-            if ui
-                .button(if self.player.playing { "Pause" } else { "Play" })
-                .clicked()
-            {
-                self.player.toggle()
-            }
-            if ui.button("▶").clicked() {
-                self.player.seek(frame + 1)
-            }
-            ui.toggle_value(&mut self.player.repeat, "Loop");
-            ComboBox::from_id_salt("rate")
-                .width(60.)
-                .selected_text(format!("{}×", self.player.rate))
-                .show_ui(ui, |ui| {
-                    for r in [-2., -1., 0.5, 1., 1.5, 2., 4.] {
-                        if ui
-                            .selectable_value(&mut self.player.rate, r, format!("{r}×"))
-                            .changed()
-                        {
-                            self.player.dirty = true
-                        }
-                    }
-                });
-            if self.player.speaker.is_none() {
-                if ui
-                    .button(RichText::new("Reconnect audio").color(CORAL))
-                    .on_hover_text(&self.player.audio_error)
-                    .clicked()
-                {
-                    self.player.reconnect_audio();
-                }
-            } else {
-                meter(ui, self.player.level);
-            }
-        });
+        self.transport(ui);
     }
     fn scopes(&self, ui: &mut Ui, size: Vec2) {
         let (r, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -257,7 +226,7 @@ impl Editor {
         paint.rect_filled(r, 4., BASE);
         let mut hist = [0u32; 256];
         let w = self.player.size[0].max(1);
-        for (i, rgb) in self.player.rgb.chunks_exact(3).enumerate().step_by(13) {
+        for (i, rgb) in self.player.rgb().chunks_exact(3).enumerate().step_by(13) {
             let [red, g, b] = [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
             let l = 0.2126 * red + 0.7152 * g + 0.0722 * b;
             hist[l as usize] += 1;
@@ -295,6 +264,62 @@ impl Editor {
             }
         }
     }
+    fn playback_settings(&mut self, ui: &mut Ui) {
+        let restore = ui.horizontal(|ui| {
+            self.smooth_playback(ui);
+            ui.button("Restore defaults").clicked()
+        }).inner;
+        let old = self.player.prefs;
+        let mut prefs = if restore { Default::default() } else { old };
+        ui.small("Saved on this computer. Preview quality leaves exports unchanged.");
+        ui.add_space(8.);
+        label(ui, "PREVIEW");
+        ui.horizontal(|ui| {
+            ui.label("Quality");
+            let project = self.player.source.as_ref().unwrap_or(&self.p);
+            quality(ui,&mut prefs,project,self.player.source.is_some());
+            let [w,h] = prefs.dimensions(project,self.player.source.is_some());
+            ui.small(format!("{w} × {h}"));
+        });
+        if prefs.quality == Quality::Full {
+            ui.small("Full uses originals. Lower qualities remember your proxy preference.");
+        } else {
+            ui.checkbox(&mut prefs.proxy, "Use available proxies")
+                .on_hover_text("Uses originals until proxies are ready. Turn off for originals only. Raw INSV then requires a full spherical stitch.");
+        }
+        ui.checkbox(&mut prefs.scrub_audio, "Play audio while scrubbing")
+            .on_hover_text(&self.player.scrub_info);
+        ui.separator();
+        label(ui, "BUFFERING");
+        ui.add(Slider::new(&mut prefs.seconds, 1..=10).suffix(" s").text("Read ahead"));
+        prefs.startup = prefs.startup.min(prefs.seconds);
+        ui.add(Slider::new(&mut prefs.startup, 1..=prefs.seconds).suffix(" s").text("Start and refill"));
+        ui.small("A larger starting buffer can prevent pauses but takes longer to fill.");
+        ui.add(Slider::new(&mut prefs.memory, 96..=1024).suffix(" MiB").text("Frame cache"));
+        ui.checkbox(&mut prefs.parallel, "Decode two blocks in parallel");
+        ui.small("Buffer times are targets. Preview size, speed and cache space affect how much fits.");
+        if self.store.is_some() && self.p.settings.battery {
+            ui.colored_label(CORAL, "Reduce background CPU limits this project to 96 MiB and one decoder.");
+        }
+        if old != prefs {
+            self.player.prefs = prefs;
+            if old.quality != prefs.quality || old.width != prefs.width || old.proxy != prefs.proxy || old.memory != prefs.memory {
+                self.player.invalidate();
+            } else if self.player.playing
+                && (old.seconds != prefs.seconds || old.startup != prefs.startup || old.parallel != prefs.parallel)
+            {
+                self.player.dirty = true;
+            }
+        }
+        if self.store.is_some() {
+            ui.separator();
+            label(ui, "PLAYBACK STATUS");
+            ui.label(self.player.cache_status());
+            if ui.button("Clear playback RAM").on_hover_text("Pause and release cached frames. Keep the current picture and proxy files.").clicked() {
+                self.player.clear_cache();
+            }
+        }
+    }
     pub(super) fn dialogs(&mut self, ctx: &Context) {
         if self.dialog.is_empty() {
             return;
@@ -309,25 +334,19 @@ impl Editor {
         window
             .show(ctx, |ui| match self.dialog.as_str() {
                 "Export" => self.export_ui(ui),
-                "Playback and cache" => {
-                    ui.set_min_width(375.);
-                    label(ui,"PLAYBACK");
-                    ui.label(self.player.cache_status());
-                    let old=self.player.prefs;
-                    ui.add(Slider::new(&mut self.player.prefs.seconds,1..=10).text("Buffer target").suffix(" s"));
-                    ui.add(Slider::new(&mut self.player.prefs.memory,96..=1024).text("Frame cache").suffix(" MiB"));
-                    ui.checkbox(&mut self.player.prefs.parallel,"Decode two blocks in parallel");
-                    ui.small("The buffer shares cached frames. Resolution, speed and available cache space limit how far playback reads ahead.");
-                    if self.p.settings.battery {ui.small("Reduce background CPU limits the cache to 96 MiB and uses one decoder.");}
-                    if old!=self.player.prefs {self.player.invalidate()}
-                    if ui.button("Clear playback RAM").clicked(){self.player.clear_cache()}
-                    ui.small("Least recently used frames are released automatically. Clearing pauses playback and keeps the current picture.");
+                "Settings" => {
+                    ui.set_min_width(420.);
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.project_settings, false, "Playback");
+                        ui.add_enabled_ui(self.store.is_some(), |ui| {
+                            ui.selectable_value(&mut self.project_settings, true, "Project");
+                        });
+                    });
                     ui.separator();
-                    label(ui,"PROJECT STORAGE");
-                    ui.small("Playback does not keep a disk cache. Generated proxies are separate. Older project revisions may need to regenerate superseded proxies.");
-                    self.proxy_cleanup(ui);
-                }
-                "Project" => {
+                    if !self.project_settings || self.store.is_none() {
+                        self.playback_settings(ui);
+                        return;
+                    }
                     let mut settings = self.p.settings.clone();
                     let mut title = self.p.title.clone();
                     ui.text_edit_singleline(&mut title);
@@ -625,7 +644,7 @@ impl Editor {
         }
     }
 }
-fn meter(ui: &mut Ui, peak: f32) {
+pub(super) fn meter(ui: &mut Ui, peak: f32) {
     ui.add(
         ProgressBar::new(peak.min(1.))
             .desired_width(64.)

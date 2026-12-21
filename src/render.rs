@@ -297,6 +297,9 @@ pub fn sample_span(start: i64, end: i64, fps: f64, rate: f64) -> i64 {
     at(end) - at(start)
 }
 
+mod playback;
+pub use playback::{monitor_frames, stream_blocks};
+
 fn graph(
     s: &Store,
     p: &Project,
@@ -305,6 +308,19 @@ fn graph(
     c: &mut Command,
     mode: &str,
     origin: i64,
+) -> Result<Vec<PictureInput>> {
+    make_graph(s, p, o, dir, c, mode, origin, None)
+}
+
+fn make_graph(
+    s: &Store,
+    p: &Project,
+    o: &Output,
+    dir: &Path,
+    c: &mut Command,
+    mode: &str,
+    origin: i64,
+    monitor: Option<playback::Decode>,
 ) -> Result<Vec<PictureInput>> {
     let mut inputs = Vec::new();
     let fps = p.settings.fps;
@@ -392,8 +408,17 @@ fn graph(
                 let masked = !sound && !m.matte.is_empty() && param("remove_background", 0.) > 0.5;
                 let path = s.locate(m, o.preview)?;
                 let proxy = o.preview && !m.proxy.is_empty() && path == s.resolve(&m.proxy);
+                let scaler = monitor.and_then(playback::Decode::scaler).filter(|_| {
+                    !sound && !m.still && !proxy && !masked && playback::can_scale(m, x, w, h)
+                });
                 if !sound {
                     inputs.push(PictureInput {
+                        decode: match (scaler, monitor) {
+                            (Some((backend, _, _)), _) => backend,
+                            (_, Some(playback::Decode::Cpu) | None) => "CPU",
+                            _ => "Auto",
+                        },
+                        media: m.id.clone(),
                         start,
                         stop,
                         proxy,
@@ -431,7 +456,19 @@ fn graph(
                     if mode == "video" && !o.hw_decode {
                         c.args(["-threads:v", "4"]);
                     }
-                    if o.hw_decode && !sound {
+                    if let Some((backend, _, _)) = scaler {
+                        let surface = if backend == "videotoolbox" {
+                            "videotoolbox_vld"
+                        } else {
+                            backend
+                        };
+                        c.args(["-hwaccel", backend, "-hwaccel_output_format", surface]);
+                    } else if !sound && monitor.is_some() {
+                        if monitor != Some(playback::Decode::Cpu) {
+                            c.args(["-hwaccel", "auto"]);
+                        }
+                        c.args(["-threads:v", "4"]);
+                    } else if o.hw_decode && !sound {
                         c.args(["-hwaccel", "auto"]);
                     }
                     c.args(["-ss", &seek.to_string()]);
@@ -558,6 +595,18 @@ fn graph(
                     continue;
                 }
                 f = format!("[{idx}:v:0]setpts=PTS-STARTPTS");
+                if let Some((_, filter, options)) = scaler {
+                    let format = if m.metadata["streams"]
+                        .as_array()
+                        .and_then(|a| a.iter().find(|v| v["codec_type"] == "video"))
+                        .is_some_and(|v| v["pix_fmt"] == "yuv420p10le")
+                    {
+                        "p010le"
+                    } else {
+                        "nv12"
+                    };
+                    f += &format!(",{filter}=w={w}:h={h}{options},hwdownload,format={format}");
+                }
                 if masked {
                     // Merge before retiming and crop so both streams follow the same edit.
                     // Travel projects only have a scaled proxy. Restore the mask's pixel grid.
@@ -577,22 +626,34 @@ fn graph(
                     } else {
                         String::new()
                     };
-                    let threshold = param("mask_threshold",0.5).clamp(0.01,0.99);
-                    let softness = param("mask_transition",1.).clamp(0.01,1.);
-                    let adjust = format!(",lut=y='if(eq(val,0)+eq(val,255),val,clip((val-{})/{}+127.5,0,255))'",threshold*255.,softness);
-                    let grow = param("mask_expand",0.).round().clamp(-6.,6.) as i32;
-                    let morph = if grow<0 {",erosion"} else {",dilation"}.repeat(grow.unsigned_abs() as usize);
-                    f += &format!(",format=rgba[cam{n}];[{input}:v:0]setpts=PTS-STARTPTS,format=gray{adjust}{morph}{blur}");
+                    let threshold = param("mask_threshold", 0.5).clamp(0.01, 0.99);
+                    let softness = param("mask_transition", 1.).clamp(0.01, 1.);
+                    let adjust = format!(
+                        ",lut=y='if(eq(val,0)+eq(val,255),val,clip((val-{})/{}+127.5,0,255))'",
+                        threshold * 255.,
+                        softness
+                    );
+                    let grow = param("mask_expand", 0.).round().clamp(-6., 6.) as i32;
+                    let morph = if grow < 0 { ",erosion" } else { ",dilation" }
+                        .repeat(grow.unsigned_abs() as usize);
+                    f += &format!(
+                        ",format=rgba[cam{n}];[{input}:v:0]setpts=PTS-STARTPTS,format=gray{adjust}{morph}{blur}"
+                    );
                     input += 1;
                     if !x.paint.is_empty() {
-                        ensure!(m.width<=4096 && m.height<=4096,"Unsupported webcam dimensions");
-                        let file=dir.join(format!("paint-{n}.png"));
-                        crate::recording::raster(&x.paint,m.width,m.height).save(&file)?;
+                        ensure!(
+                            m.width <= 4096 && m.height <= 4096,
+                            "Unsupported webcam dimensions"
+                        );
+                        let file = dir.join(format!("paint-{n}.png"));
+                        crate::recording::raster(&x.paint, m.width, m.height).save(&file)?;
                         c.arg("-i").arg(file);
-                        f+=&format!(",format=rgb24[auto{n}];[auto{n}][{input}:v:0]overlay=format=rgb:repeatlast=1,format=gray");
-                        input+=1;
+                        f += &format!(
+                            ",format=rgb24[auto{n}];[auto{n}][{input}:v:0]overlay=format=rgb:repeatlast=1,format=gray"
+                        );
+                        input += 1;
                     }
-                    f+=&format!("[mask{n}];[cam{n}][mask{n}]alphamerge");
+                    f += &format!("[mask{n}];[cam{n}][mask{n}]alphamerge");
                 }
                 if x.speed == 0. {
                     f += ",trim=end_frame=1"
@@ -646,7 +707,8 @@ fn graph(
                         {
                             chain += &commands(dir, &name, clip.len, fps, values)?;
                         }
-                        chain += &format!(",{name}=input=e:output={kind}:w={w}:h={h}");
+                        // Camera keys are absolute angles. Don't accumulate rotations on each command.
+                        chain += &format!(",{name}=input=e:output={kind}:w={w}:h={h}:reset_rot=1");
                         for (k, v) in values(0) {
                             chain += &format!(":{k}={v}")
                         }
@@ -885,8 +947,16 @@ fn graph(
             "[mix]apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB[a]"
         ));
     }
-    fs::write(dir.join("graph.txt"), lines.join(";\n"))?;
-    c.args(["-filter_complex_script", "graph.txt"]);
+    let filters = lines.join(";\n");
+    if monitor.is_some()
+        && filters.len() <= 8192
+        && c.get_args().map(|a| a.len() + 3).sum::<usize>() < 16000
+    {
+        c.arg("-filter_complex").arg(filters);
+    } else {
+        fs::write(dir.join("graph.txt"), filters)?;
+        c.args(["-filter_complex_script", "graph.txt"]);
+    }
     if mode == "both" {
         return Ok(inputs);
     }
@@ -1084,9 +1154,9 @@ pub(crate) fn mix_samples(s: &Store, p: &Project, o: &Output, cancel: &Cancel) -
 fn supports_frame_stats() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SUPPORTED.get_or_init(|| {
-        ff().args(["-h", "full"]).output().is_ok_and(|help| {
-            String::from_utf8_lossy(&help.stdout).contains("-stats_enc_pre_fmt")
-        })
+        ff().args(["-h", "full"])
+            .output()
+            .is_ok_and(|help| String::from_utf8_lossy(&help.stdout).contains("-stats_enc_pre_fmt"))
     })
 }
 
@@ -1104,7 +1174,9 @@ fn encoder_progress(report: &Path, frames: Option<i64>, seconds: f64) -> Option<
             Some(value as f64)
         })
     };
-    if let Some(total) = frames && let Some(done) = latest("frame=") {
+    if let Some(total) = frames
+        && let Some(done) = latest("frame=")
+    {
         return Some((done / total.max(1) as f64).min(1.));
     }
     Some((latest("out_time_us=")? / 1e6 / seconds).min(1.))
@@ -1208,12 +1280,15 @@ pub fn export(
             }
             let frames_in = (pass == "video" && supports_frame_stats()).then(|| {
                 let stats = format!("{name}.frames");
-                c.arg("-stats_enc_pre:v:0").arg(&stats)
+                c.arg("-stats_enc_pre:v:0")
+                    .arg(&stats)
                     .args(["-stats_enc_pre_fmt:v:0", "frame={n}"]);
                 dir.join(stats)
             });
             let report = dir.join(format!("{name}.progress"));
-            c.args(["-stats_period", "0.1", "-progress"]).arg(&report).arg(&name);
+            c.args(["-stats_period", "0.1", "-progress"])
+                .arg(&report)
+                .arg(&name);
             let weight = |frame: f64| {
                 let fraction = (frame - o.start as f64) / (o.end - o.start) as f64;
                 if sound {
@@ -1290,7 +1365,9 @@ pub fn export(
             }
         }
         let report = dir.join("finish.progress");
-        c.args(["-stats_period", "0.1", "-progress"]).arg(&report).arg(&dest);
+        c.args(["-stats_period", "0.1", "-progress"])
+            .arg(&report)
+            .arg(&dest);
         let seconds = (o.end - o.start) as f64 / p.settings.fps;
         let mut last = 0.;
         run_with_tick(&mut c, cancel, || {
@@ -1321,6 +1398,8 @@ fn publish(dest: &Path, path: &Path) -> Result<()> {
 }
 #[derive(Clone)]
 pub struct PictureInput {
+    pub decode: &'static str,
+    pub media: String,
     pub start: i64,
     pub stop: i64,
     pub proxy: bool,
@@ -1345,7 +1424,9 @@ pub fn monitor_width(p: &Project, edge: u32) -> u32 {
 }
 
 pub fn playback_chunk(p: &Project, width: u32) -> i64 {
-    let [w, h] = preview_size(p, width);
+    monitor_chunk(p, preview_size(p, width))
+}
+pub fn monitor_chunk(p: &Project, [w,h]: [u32;2]) -> i64 {
     let bytes_per_frame = w as i64 * h as i64 * 3;
     let cap = if p.settings.battery { 12 } else { 32 } * 1024 * 1024;
     ((p.settings.fps * 0.8).ceil().clamp(4., 48.) as i64).min((cap / bytes_per_frame).max(1))

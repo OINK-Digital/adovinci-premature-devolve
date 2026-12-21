@@ -1,3 +1,4 @@
+mod camera;
 mod dialogs;
 mod dialogue;
 mod export;
@@ -7,6 +8,7 @@ mod masking;
 mod studio;
 mod timeline;
 mod titles;
+mod transport;
 use crate::{player::Player, sound::*};
 use adovinci::{api, media::*, model::*, render::*, store::*};
 use anyhow::{Context as _, Result, ensure};
@@ -121,6 +123,7 @@ pub struct Editor {
     voice: Voice,
     studio: studio::Studio,
     mask_editor:Option<masking::Edit>,
+    camera: Option<camera::Gesture>,
     last_poll: Instant,
     modified: Option<std::time::SystemTime>,
     status: String,
@@ -147,6 +150,7 @@ pub struct Editor {
     job: Option<Job>,
     paused: bool,
     dialog: String,
+    project_settings: bool,
     codex_brief: String,
     codex_review_only: bool,
     output: Output,
@@ -193,6 +197,7 @@ impl Editor {
             assets: Assets::default(),
             studio: studio::Studio::restore(cc.storage),
             mask_editor:None,
+            camera: None,
             voice: Voice {
                 count: 3,
                 track: "A2".into(),
@@ -224,6 +229,7 @@ impl Editor {
             job: None,
             paused: false,
             dialog: String::new(),
+            project_settings: false,
             codex_brief: String::new(),
             codex_review_only: false,
             output: export::defaults(false),
@@ -311,6 +317,7 @@ impl Editor {
                     ..Default::default()
                 };
                 self.player.source = None;
+                self.camera = None;
                 self.player.clear_picture();
                 self.player.rate = 1.;
                 self.player.repeat = false;
@@ -356,7 +363,8 @@ impl Editor {
                     if action != "apply"
                         || ops
                             .iter()
-                            .any(|op| op["id"] == id || op["op"] == "settings")
+                            .any(|op| op["op"] == "settings" || self.player.source.as_ref()
+                                .is_some_and(|source| source.media.iter().any(|m| op["id"] == m.id)))
                     {
                         self.player.source =
                             self.p.asset(&id).and_then(|m| self.library_source(m)).ok();
@@ -671,6 +679,12 @@ impl Editor {
         });
         self.job.as_mut().unwrap().worker = Some(worker);
     }
+    fn settings_button(&mut self, ui: &mut Ui) {
+        if ui.button("Settings").on_hover_text("Playback and project settings").clicked() {
+            self.project_settings = false;
+            self.dialog = "Settings".into();
+        }
+    }
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("◩  AdoVinci").strong().color(MINT).size(18.));
@@ -691,6 +705,7 @@ impl Editor {
                 }
             }
             if self.store.is_none() {
+                self.settings_button(ui);
                 return;
             }
             if ui
@@ -733,7 +748,8 @@ impl Editor {
                 {
                     self.dialog = "Export".into()
                 }
-                for d in ["Project", "Codex", "Voiceover", "Dialogue", "History"] {
+                self.settings_button(ui);
+                for d in ["Codex", "Voiceover", "Dialogue", "History"] {
                     if d=="Voiceover" && self.studio.busy(){continue}
                     if ui.button(d).clicked() {
                         self.dialog = d.into()
@@ -904,6 +920,7 @@ impl eframe::App for Editor {
                     }
                 });
             });
+            self.dialogs(ctx);
             return;
         }
         let drops: Vec<_> = ctx.input(|i| {
@@ -916,9 +933,10 @@ impl eframe::App for Editor {
         if !drops.is_empty() {
             self.import(drops)
         }
+        self.update_camera(ctx);
         self.shortcuts(ctx);
         self.record_tick(ctx);
-        self.player.tick(ctx, self.store.as_ref().unwrap(), &self.p);
+        self.player.tick(ctx, self.store.as_ref().unwrap(), &self.p, self.camera.as_ref().map(|g| &g.clip));
         TopBottomPanel::bottom("sequence")
             .resizable(true)
             .default_height(290.)

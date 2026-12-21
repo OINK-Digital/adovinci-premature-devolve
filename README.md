@@ -36,7 +36,7 @@ On Windows, a console accompanies the desktop so the same executable can serve l
 3. Drag onto a track or select a lane and use Add. Place permits overlap, insert opens a gap, overwrite replaces the covered interval and append uses the track end. Picture and sound are linked by default. Choose **Silent drop** for silent B-roll.
 4. Select a clip for timing, transitions, effects and keyframes. Position uses fractions of frame size. Click a diamond to add a key at the playhead. Expand the list for timing and easing. Right-click a property name to copy, paste or reset keys. Overlap the next clip with a fade-in for a dissolve. Use corresponding fades on overlapping audio clips.
 5. Default video order is V1, V2, FX, T1 from bottom to top. Place adjustment clips on FX and titles on T1. Add a grade in Effects and park the playhead inside the adjustment clip. Click the **eye** on the left of the FX track to compare. A crossed-out eye hides that track in the monitor and export. Audio headers have **M** for mute and **S** for solo. Multiple soloed tracks play together. Mute still applies to a soloed track. **Compact tracks** reduces row height without changing the saved project. Use Raise and Lower to reorder tracks. Select a spherical clip and drag the embedded picture to set orientation. Use yaw, pitch, roll and FOV keys for animated views.
-6. **Prefer proxies** uses available proxies. Hover the monitor’s source indicator to see the actual video files used for that frame. A fallback to originals appears in orange. Detach opens an independent monitor. Move it to a second display and double-click for full screen. Escape returns to windowed mode. Turn off Detach to embed it again.
+6. Open the sliders icon above the picture and click **Smooth playback** to prepare lighter editing copies for visible video clips in the current sequence or source. The monitor shows which files are playing. Orange means an original is still in use while proxies are enabled. Hover for file paths. For originals only, turn off **Use available proxies** in **Settings > Playback**. Raw INSV requires a full spherical stitch in this mode. Detach opens an independent monitor. Move it to a second display and double-click for full screen. Escape returns to windowed mode. Turn off Detach to embed it again.
 7. Voiceover lets you monitor a microphone and choose an audio track, countdown and latency. Stop and insert creates an independent WAV. Replace covers the recorded section while retaining older takes.
 8. Choose an export location. The desktop editor locks editing while rendering and replaces an existing output only after a successful render. Project media is protected. Use H.264 or HEVC for MP4, ProRes for MOV, WAV for sound or PNG for one frame. Choose **Sequence** and **Match FPS** to inherit project settings. When the NVIDIA encoder initializes, the desktop editor defaults to NVIDIA GPU / H.264 with a 6 Mbps VBR target. Choose CPU / H.264 if hardware encoding fails. The preview resolution limits the long edge in either orientation and does not change export size. Final export ignores proxies unless preview use is explicitly selected.
 
@@ -91,7 +91,13 @@ Download [the MobileNetV3 FP32 model](https://github.com/PeterL1n/RobustVideoMat
 
 ### Playback and cache
 
-Open **Cache** above the program monitor to see buffered seconds, frame cache usage, hits, misses and refills. The default playback target is four seconds with a 384 MiB RAM cache. Preview resolution and memory limit the actual buffer. Parallel decoding is optional and defaults on with eight or more available logical processors. Reduce background CPU uses one decoder and caps the frame cache at 96 MiB.
+Open **Settings** in the top bar. **Playback** opens first and saves your preferences on this computer. With a project open, use **Settings > Project** for project dimensions, import options and proxy generation.
+
+The quality menu next to **SOURCE** or **PROGRAM** applies to the library, timeline, scrubbing and detached monitor. **Full** uses originals at the source or sequence dimensions. **Reduced** (75%), **Half**, **Quarter** and **Eighth** scale each dimension and respect your proxy preference. Fixed sizes set the long edge in pixels. Full can require substantially more memory and processing time.
+
+**Smooth playback** queues missing proxies starting at the playhead, then covers earlier clips. Leave playback stopped while they process. Check **Jobs** for progress or errors. The preset selects a 320 px preview, uses available proxies, reads up to eight seconds ahead and aims to buffer three seconds before starting. After each audio underrun the player waits for one more block before resuming, up to the read-ahead limit. These choices leave export quality unchanged.
+
+**Read ahead** controls how much playback prepares while running. **Start and refill** trades a longer wait for more protection against short slowdowns. Defaults are four seconds ahead, one second to start and a 384 MiB frame cache. The player prepares whole blocks. Preview resolution, speed and memory limit the actual buffer. Check **Playback status** for buffered seconds, cache use and refills. Parallel decoding defaults on with eight or more available logical processors. **Reduce background CPU** in the Project tab uses one decoder and caps the frame cache at 96 MiB.
 
 Playback evicts least recently used frames automatically. **Clear playback RAM** pauses and releases cached blocks. The limit applies to cached frames and audio, not the entire application or decoder processes. Playback uses temporary working files and keeps no persistent disk cache. **Clear superseded proxies** is separate and only removes verified old generated proxies. Older revisions may need to regenerate those proxies.
 
@@ -144,7 +150,7 @@ To add a collection, run `adovinci.exe install-luts "FOLDER"` and reopen the app
 
 ## Work with an editing agent
 
-Click **Codex** between **Voiceover** and **Project**. Write your request, tick **Review only** for feedback and click **Copy Codex brief**. Paste the whole brief into an agent chat that can run local commands and access the project. [See the steps with screenshots](docs/AGENT-GUIDE.md).
+Click **Codex** between **Voiceover** and **Settings**. Write your request, tick **Review only** for feedback and click **Copy Codex brief**. Paste the whole brief into an agent chat that can run local commands and access the project. [See the steps with screenshots](docs/AGENT-GUIDE.md).
 
 The button is labelled **Codex**, but the local API also works with other capable agents. For a reusable workflow, point the agent to the [editing skill](skills/adovinci-video-editing/SKILL.md). The [editorial guide](docs/EDITORIAL.md) covers footage searches, review and timeline edits.
 
@@ -166,6 +172,8 @@ Edits save immediately. Trip.ado contains the current JSON project, Trip.ado.his
 **Processing controls** — Use Pause and Resume at the bottom. Playback and scrubbing take priority over preparation. The editor automatically saves edits and asks about unsaved work on close. Closing or switching projects saves the queue in the project data folder and stops processing. Reopening resumes unfinished jobs. Ordinary long proxies reuse verified 15-second segments, indexing reuses completed analysis blocks and speech reuses completed chunks. The current incomplete section can repeat. External stitching, exports and transfers can restart their current job.
 
 ## Insta360 and transcription
+
+Drag the picture to look around a 360° shot and scroll up to zoom in or down to zoom out. This also works in the detached monitor. In **Program**, the top visible video at the playhead must be an unlocked 360° clip. Each drag or burst of scrolling pauses playback and saves one undoable edit. Animated controls update at the current frame. In **Source**, these changes only affect the temporary preview.
 
 Import the VID recording. Keep LRV files alongside when available. The X4 stores both lenses in one VID. Older paired names are also recognised. A known stitched 2:1 proxy can use the same stem followed by .proxy.mp4. A raw LRV is only used for compatible projections.
 

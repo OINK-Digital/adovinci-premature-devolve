@@ -335,23 +335,31 @@ pub(crate) fn run_with_tick(c: &mut Command, cancel: &Cancel, tick: impl FnMut()
 // Drain stdout concurrently so an interrupted seek can kill a decoder even
 // when the pipe is blocked. The graph bounds this stream to the requested span.
 pub(crate) fn preview_rgb(c: &mut Command, cancel: &Cancel, bytes: usize) -> Result<Vec<u8>> {
+    preview_pipe(c, cancel, move |pipe| {
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(bytes.saturating_add(1))?;
+        pipe.take(bytes as u64 + 1).read_to_end(&mut rgb)?;
+        Ok(rgb)
+    })
+}
+
+pub(crate) fn preview_pipe<T: Send>(
+    c: &mut Command,
+    cancel: &Cancel,
+    read: impl FnOnce(std::process::ChildStdout) -> Result<T> + Send,
+) -> Result<T> {
     cancel.checkpoint()?;
     let f = tempfile::tempfile()?;
     let mut child = c.stdout(Stdio::piped()).stderr(f.try_clone()?).spawn()?;
     let pipe = child.stdout.take().context("missing preview pipe")?;
     thread::scope(|scope| {
-        let reader = scope.spawn(move || -> Result<Vec<u8>> {
-            let mut rgb = Vec::new();
-            rgb.try_reserve_exact(bytes.saturating_add(1))?;
-            pipe.take(bytes as u64 + 1).read_to_end(&mut rgb)?;
-            Ok(rgb)
-        });
+        let reader = scope.spawn(move || read(pipe));
         let status = wait_for_command(child, f, cancel, || {});
-        let rgb = reader
+        let result = reader
             .join()
-            .map_err(|_| anyhow::anyhow!("preview reader stopped"))??;
+            .map_err(|_| anyhow::anyhow!("preview reader stopped"))?;
         status?;
-        Ok(rgb)
+        result
     })
 }
 

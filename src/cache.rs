@@ -78,6 +78,11 @@ impl FrameCache {
         inner.chunks.push_back(hit.clone());
         Some(hit)
     }
+    pub fn contains_playback(&self, first: i64, count: i64) -> bool {
+        self.inner.lock().unwrap().chunks.iter().any(|d| {
+            !d.samples.is_empty() && d.first <= first && d.first + d.count as i64 >= first + count
+        })
+    }
     /// After a seek, the first block may start inside a previously decoded interval.
     pub fn playback(&self, first: i64, count: i64, fps: f64) -> Option<Arc<Frames>> {
         let end = first + count;
