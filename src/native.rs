@@ -83,6 +83,7 @@ pub struct Native {
     handle: Handle,
     renderer: Handle,
     gl: Arc<glow::Context>,
+    texture_format: i32,
     texture: Option<(glow::Texture, egui::TextureId)>,
     fbo: Option<glow::Framebuffer>,
     size: [u32; 2],
@@ -94,6 +95,7 @@ pub struct Native {
     generation: u64,
     acknowledged: bool,
     got_picture: bool,
+    drag: Option<(i64, Instant, bool)>,
 }
 
 impl Native {
@@ -104,6 +106,20 @@ impl Native {
         );
         let mut proc = cc.get_proc_address.context("OpenGL loader unavailable")?;
         let gl = cc.gl.clone().context("OpenGL unavailable")?;
+        // Match egui_glow 0.31's managed textures. Its sRGB shader converts
+        // linear samples back to display values. Sampling mpv's display-encoded
+        // output from plain RGBA8 would apply that transfer a second time.
+        use eframe::egui_glow::ShaderVersion;
+        let srgb = ShaderVersion::get(&gl) == ShaderVersion::Es300
+            || gl
+                .supported_extensions()
+                .iter()
+                .any(|ext| ext.contains("sRGB"));
+        let texture_format = if srgb {
+            glow::SRGB8_ALPHA8
+        } else {
+            glow::RGBA8
+        } as i32;
         let api = Api::load()?;
         unsafe {
             let handle = (api.create)();
@@ -114,6 +130,7 @@ impl Native {
                 handle,
                 renderer: null_mut(),
                 gl,
+                texture_format,
                 texture: None,
                 fbo: None,
                 size: [0; 2],
@@ -125,6 +142,7 @@ impl Native {
                 generation: 0,
                 acknowledged: false,
                 got_picture: false,
+                drag: None,
             };
             for (key, value) in [
                 ("config", "no"),
@@ -196,6 +214,7 @@ impl Native {
         self.active
     }
     pub fn stop(&mut self) {
+        self.drag = None;
         if self.active {
             let _ = self.command(0, &["stop"]);
             self.active = false;
@@ -228,7 +247,7 @@ impl Native {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                self.texture_format,
                 size[0] as i32,
                 size[1] as i32,
                 0,
@@ -260,7 +279,7 @@ impl Native {
                 self.fbo.unwrap().0.get() as i32,
                 self.size[0] as i32,
                 self.size[1] as i32,
-                glow::RGBA8 as i32,
+                self.texture_format,
             ];
             // egui's top UV is zero. mpv's default offscreen orientation matches it.
             let mut block = 0i32;
@@ -271,6 +290,7 @@ impl Native {
             ];
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::BLEND);
+            // mpv already emits display values. Only decode sRGB on sampling.
             gl.disable(glow::FRAMEBUFFER_SRGB);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
@@ -312,7 +332,7 @@ impl Native {
                         continue;
                     }
                     match (event.tag, prop.format) {
-                        (1, 5) if self.ready => {
+                        (1, 5) if self.ready && !player.direct_scrub() => {
                             let time = unsafe { *prop.data.cast::<f64>() };
                             player.frame = ((time * fps).floor() as i64).clamp(0, end - 1);
                         }
@@ -341,11 +361,12 @@ impl Native {
         frame: &mut eframe::Frame,
         enabled: bool,
     ) -> Result<bool> {
+        let drag =
+            player.direct_scrub() && ctx.input(|i| i.pointer.primary_down()) && !player.dirty;
         let source = player.source.as_ref().filter(|p| {
             enabled
                 && player.prefs.native_source
-                && player.playing
-                && player.rate > 0.
+                && (drag || player.playing && player.rate > 0.)
                 && !player.preroll
                 && plain(p)
         });
@@ -369,12 +390,14 @@ impl Native {
             player.native_picture = None;
             // Retire any events queued by the old file before issuing a load.
             unsafe { while (*(self.api.wait_event)(self.handle, 0.)).id != 0 {} }
-            player.stop();
-            player.playing = true;
+            if !drag {
+                player.stop();
+                player.playing = true;
+            }
             player.dirty = false;
             player.error.clear();
             player.frame = player.frame.clamp(0, end - 1);
-            if player.frame == end - 1 {
+            if !drag && player.frame == end - 1 {
                 player.frame = 0;
             }
             player.original_ids.clear();
@@ -396,9 +419,10 @@ impl Native {
             self.acknowledged = false;
             self.active = true;
             let opts = format!(
-                "start={:.9},speed={},pause=no",
+                "start={:.9},speed={},pause={}",
                 player.frame as f64 / fps,
-                player.rate
+                if drag { 1. } else { player.rate },
+                if drag { "yes" } else { "no" }
             );
             self.command(
                 self.generation,
@@ -411,7 +435,11 @@ impl Native {
                 ],
             )?;
         }
-        if self.events(player, fps, end)? {
+        if drag && self.drag.is_none() {
+            self.command(0, &["set", "pause", "yes"])?;
+            self.drag = Some((-1, Instant::now(), false));
+        }
+        if self.events(player, fps, end)? && !drag {
             self.stop();
             player.native_picture = None;
             player.seek(if player.repeat { 0 } else { end - 1 });
@@ -424,6 +452,32 @@ impl Native {
             self.paint()?;
             if self.loaded && self.acknowledged {
                 self.got_picture = true;
+            }
+        }
+        // Keep one decoder open. Coalesce movement while a seek is in flight,
+        // then refine a keyframe preview when the pointer comes to rest.
+        if drag
+            && self.loaded
+            && let Some((last, sent, rough)) = self.drag
+        {
+            let moved = player.frame != last;
+            let elapsed = sent.elapsed();
+            let refine = rough && !moved && elapsed >= Duration::from_millis(95);
+            if (moved || refine)
+                && (last < 0
+                    || elapsed >= Duration::from_millis(180)
+                    || self.ready && elapsed >= Duration::from_millis(32))
+            {
+                let fast = moved && last >= 0 && (last.abs_diff(player.frame) as f64) > fps * 0.4;
+                let flags = if fast {
+                    "absolute+keyframes"
+                } else {
+                    "absolute+exact"
+                };
+                let seconds = format!("{:.9}", player.frame as f64 / fps);
+                self.command(0, &["seek", &seconds, flags])?;
+                self.drag = Some((player.frame, Instant::now(), fast));
+                self.ready = false;
             }
         }
         if self.got_picture {
@@ -466,7 +520,7 @@ impl Drop for Native {
 }
 
 // Never bypass edits, recording layouts, spherical projection or the audio mix.
-fn plain(p: &Project) -> bool {
+pub(crate) fn plain(p: &Project) -> bool {
     let [m] = p.media.as_slice() else {
         return false;
     };

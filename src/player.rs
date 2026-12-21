@@ -100,7 +100,13 @@ impl Default for PlaybackSettings {
     }
 }
 type Blocks = mpsc::Receiver<Result<(Arc<Frames>, bool), String>>;
+struct SequencePosition {
+    frame: i64,
+    rate: f64,
+    repeat: bool,
+}
 pub struct Player {
+    sequence: Option<SequencePosition>,
     pub prefs: PlaybackSettings,
     queue_limit: usize,
     reserve: usize,
@@ -191,6 +197,7 @@ impl Player {
             last: None,
             started: None,
             source: None,
+            sequence: None,
             level: 0.,
         }
     }
@@ -201,6 +208,37 @@ impl Drop for Player {
     }
 }
 impl Player {
+    pub fn sequence_frame(&self) -> i64 {
+        self.sequence
+            .as_ref()
+            .map_or(self.frame, |saved| saved.frame)
+    }
+    pub fn view_source(&mut self, source: Project) {
+        if self.source.is_none() {
+            self.sequence = Some(SequencePosition {
+                frame: self.frame,
+                rate: self.rate,
+                repeat: self.repeat,
+            });
+            self.rate = 1.;
+            self.repeat = false;
+        }
+        self.stop();
+        self.source = Some(source);
+        self.invalidate();
+    }
+    pub fn return_to_sequence(&mut self) {
+        if self.source.take().is_none() {
+            return;
+        }
+        if let Some(saved) = self.sequence.take() {
+            self.rate = saved.rate;
+            self.repeat = saved.repeat;
+            self.frame = saved.frame;
+        }
+        self.invalidate();
+        self.seek(self.frame);
+    }
     pub fn keep_sequence_cache(&mut self, revision: u64) {
         if let Some(snapshot) = &mut self.snapshot
             && snapshot.key.source.is_none()
@@ -729,9 +767,23 @@ struct Request {
     sent: Instant,
 }
 struct Scrub {
-    tx: mpsc::Sender<Request>,
-    rx: mpsc::Receiver<(Request, Result<Arc<Frames>, String>, Duration, bool)>,
+    video: Option<mpsc::Sender<Request>>,
+    sound: Option<mpsc::Sender<Request>>,
+    pictures: mpsc::Receiver<(Request, Result<Arc<Frames>, String>, Duration, bool)>,
+    snippets: mpsc::Receiver<(Request, Vec<f32>)>,
     last: Request,
+}
+impl Scrub {
+    fn submit(&self) {
+        if let Some(tx) = &self.video {
+            let _ = tx.send(self.last);
+        }
+        if self.last.sound
+            && let Some(tx) = &self.sound
+        {
+            let _ = tx.send(self.last);
+        }
+    }
 }
 impl Player {
     pub fn shutdown(&mut self) {
@@ -743,7 +795,12 @@ impl Player {
     pub fn scrubbing(&self) -> bool {
         self.scrub.is_some()
     }
-    pub fn scrub_to(&mut self, ctx: &Context, s: &Store, p: &Project, frame: i64) {
+    pub fn direct_scrub(&self) -> bool {
+        self.scrub
+            .as_ref()
+            .is_some_and(|scrub| scrub.video.is_none())
+    }
+    pub fn scrub_to(&mut self, ctx: &Context, s: &Store, p: &Project, frame: i64, direct: bool) {
         let end = self.source.as_ref().unwrap_or(p).end();
         if end <= 0 {
             return;
@@ -766,7 +823,7 @@ impl Player {
             if changed && let Some(s) = &self.speaker {
                 s.clear()
             }
-            let _ = state.tx.send(state.last);
+            state.submit();
             self.frame = frame;
             return;
         }
@@ -776,7 +833,7 @@ impl Player {
         self.dirty = false;
         self.cancel = Cancel::default();
         let token = self.cancel.clone();
-        let project = self.source.as_ref().unwrap_or(p).clone();
+        let project = Arc::new(self.source.as_ref().unwrap_or(p).clone());
         let s = s.clone();
         let ctx = ctx.clone();
         let size = self.prefs.dimensions(&project, self.source.is_some());
@@ -791,14 +848,56 @@ impl Player {
             sound,
             sent: Instant::now(),
         };
-        let _ = tx.send(last);
-        self.scrub = Some(Scrub { tx, rx, last });
+        let (audio_tx, audio_requests) = mpsc::channel::<Request>();
+        let (samples, snippets) = mpsc::sync_channel(1);
+        let state = Scrub {
+            video: (!direct).then_some(tx),
+            sound: sound.then_some(audio_tx),
+            pictures: rx,
+            snippets,
+            last,
+        };
+        state.submit();
+        self.scrub = Some(state);
+        // Audio decoding must never hold up a seek or a video repaint.
+        if sound {
+            let (s, project, token, ctx) = (s.clone(), project.clone(), token.clone(), ctx.clone());
+            self.workers.push(thread::spawn(move || {
+                let span = (project.settings.fps * 0.145).ceil().clamp(2., 12.) as i64;
+                while let Ok(mut req) = audio_requests.recv() {
+                    for newer in audio_requests.try_iter() {
+                        req = newer;
+                    }
+                    if token.cancelled() {
+                        break;
+                    }
+                    let first = if req.reverse {
+                        (req.frame + 1 - span).max(0)
+                    } else {
+                        req.frame
+                    };
+                    let count = (end - first).min(span);
+                    if let Ok(pcm) = scrub_samples(&s, &project, first, count, proxy, &token) {
+                        let snippet = adovinci::cache::snippet(
+                            &pcm,
+                            (req.frame - first) as usize,
+                            count as usize,
+                            req.reverse,
+                        );
+                        if samples.send((req, snippet)).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }));
+        }
+        if direct {
+            return;
+        }
         let cache = if project.settings.battery { 8 } else { 24 };
         self.workers.push(thread::spawn(move || {
             let cache = FrameCache::new(cache * 1024 * 1024);
-            let fps = project.settings.fps;
-            let span =
-                ((fps * 0.145).ceil().clamp(2., 12.) as i64).min(monitor_chunk(&project, size));
             while let Ok(mut request) = requests.recv() {
                 // Coalesce pending pointer moves without starving the in-flight decoder.
                 for newer in requests.try_iter() {
@@ -809,29 +908,15 @@ impl Player {
                 }
                 let began = Instant::now();
                 let frame = request.frame;
-                let first = if request.reverse {
-                    (frame + 1 - span).max(0)
-                } else {
-                    frame
-                };
-                let count = (end - first).min(span);
-                let hit = cache
-                    .lookup(frame, 1, false)
-                    .filter(|block| !request.sound || !block.samples.is_empty());
+                let first = frame;
+                let count = 1;
+                let hit = cache.lookup(frame, 1, false);
                 let cached = hit.is_some();
                 let data = if let Some(block) = hit {
                     Ok(block)
                 } else {
                     monitor_frames(
-                        &s,
-                        &project,
-                        first,
-                        count,
-                        size,
-                        proxy,
-                        request.sound,
-                        use_native,
-                        &token,
+                        &s, &project, first, count, size, proxy, false, use_native, &token,
                     )
                     .map(|block| {
                         let block = Arc::new(block);
@@ -855,7 +940,16 @@ impl Player {
         let Some(state) = self.scrub.as_mut() else {
             return;
         };
-        let Ok((request, result, decode, cached)) = state.rx.try_recv() else {
+        if let Ok((req, pcm)) = state.snippets.try_recv()
+            && req.generation == state.last.generation
+            && self.prefs.scrub_audio
+            && let Some(device) = &self.speaker
+        {
+            let mut queue = device.queue.lock().unwrap();
+            queue.pcm.clear();
+            queue.pcm.extend(pcm);
+        }
+        let Ok((request, result, decode, cached)) = state.pictures.try_recv() else {
             return;
         };
         if request.generation != state.last.generation {
@@ -881,15 +975,6 @@ impl Player {
             self.scrub_hits,
             self.scrub_count
         );
-        if request.sound
-            && self.prefs.scrub_audio
-            && let Some(device) = &self.speaker
-        {
-            let pcm = adovinci::cache::snippet(&block.samples, index, block.count, request.reverse);
-            let mut queue = device.queue.lock().unwrap();
-            queue.pcm.clear();
-            queue.pcm.extend(pcm);
-        }
     }
     pub fn rgb(&self) -> &[u8] {
         let Some((block, index)) = &self.picture else {

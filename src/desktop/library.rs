@@ -551,7 +551,7 @@ impl Editor {
                         track = "V1".into()
                     }
                 }
-                self.place(&id, &track, self.player.frame)
+                self.place(&id, &track, self.player.sequence_frame())
             }
             if ui.button("View").clicked() {
                 preview = Some(self.assets.selected.clone())
@@ -559,8 +559,7 @@ impl Editor {
         });
         if let Some(id) = preview {
             if let Ok(q) = self.p.asset(&id).and_then(|m| self.library_source(m)) {
-                self.player.source = Some(q);
-                self.player.invalidate();
+                self.player.view_source(q);
                 self.player.seek(0)
             }
         }
@@ -577,7 +576,7 @@ impl Editor {
                     {
                         let c = Clip {
                             track: t.id.clone(),
-                            start: self.player.frame,
+                            start: self.player.sequence_frame(),
                             len: (self.p.settings.fps * 5.).round() as i64,
                             text: if kind == "title" {
                                 "Your title".into()
@@ -1123,8 +1122,7 @@ impl Editor {
                                 && let Some(t) = time.as_f64()
                                 && let Ok(src) = api::source(&self.p, &m)
                             {
-                                self.player.source = Some(src);
-                                self.player.invalidate();
+                                self.player.view_source(src);
                                 self.player.seek((t * self.p.settings.fps).round() as i64);
                             }
                         }
@@ -1147,8 +1145,7 @@ impl Editor {
                         for c in src.clips.iter_mut().filter(|c| c.track == "V1") {
                             c.params = note.view.clone()
                         }
-                        self.player.source = Some(src);
-                        self.player.invalidate();
+                        self.player.view_source(src);
                         self.player.seek(
                             (note.from_ms as f64 * self.p.settings.fps / 1000.).round() as i64,
                         );

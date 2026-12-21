@@ -181,7 +181,7 @@ impl Editor {
         });
         ui.separator();
 
-        let f = (self.player.frame - c.start).clamp(0, c.len - 1);
+        let f = (self.player.sequence_frame() - c.start).clamp(0, c.len - 1);
         let mut ops = Vec::new();
         let tab = self.inspector_tab;
         ScrollArea::vertical()
@@ -220,7 +220,7 @@ impl Editor {
                         if kind == "adjustment" {
                             let message = if track_hidden || c.disabled {
                                 "Bypassed. Enable the track and clip to see the grade."
-                            } else if self.player.frame < c.start || self.player.frame >= c.end() {
+                            } else if self.player.sequence_frame() < c.start || self.player.sequence_frame() >= c.end() {
                                 "Move the playhead inside this clip to preview the adjustment."
                             } else {
                                 "Effects apply to visible layers below."
@@ -331,7 +331,7 @@ impl Editor {
                         c.speed = -c.speed
                     }
                     if !audio && ui.button("Freeze").clicked() {
-                        let at = (self.player.frame - c.start).clamp(0, c.len - 1);
+                        let at = (self.player.sequence_frame() - c.start).clamp(0, c.len - 1);
                         let index = if c.speed < 0. { c.len - 1 - at } else { at };
                         c.source += index as f64 * c.speed.abs() / self.p.settings.fps;
                         c.speed = 0.

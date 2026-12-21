@@ -4,6 +4,12 @@ Start `adovinci api Trip.ado` and keep stdin open. Send one UTF-8 JSON object pe
 
 See [Episode editing guide](EDITORIAL.md) for compact queries, contact sheets, audio and colour analysis, linked edits, audit, cut reels, managed LUTs, graphics and project memory.
 
+## Proxy selection
+
+AI review, cut reels, audit measurements, frames, storyboards, analysis, transcription, audio analysis and measurements prefer registered proxies. If a proxy is missing, the available source or full stitch is used. Cached results can avoid decoding altogether. Set `"original":true` for source-critical work. This takes precedence over preview flags and requires the source for new reads. A frame response reports `proxy`. The `render` endpoint defaults to original-quality inputs for delivery. Set `options.preview` to true for intermediate renders.
+
+Proxy jobs report `proxy_encoder` while running and on success. Existing proxies can be reused. Windows tries FFmpeg NVENC, Quick Sync and AMF. macOS tries VideoToolbox. Compatible clips can use hardware decoding and scaling. Other clips can still use hardware encoding after software processing. Unsupported encodes fall back to libx264. Hardware bitrate targets depend on frame size, frame rate and the quality setting. CRF zero or setting the environment variable `ADOVINCI_CPU_PROXIES=1` selects software encoding. Rebuild a proxy to apply new settings.
+
 ## First sequence
 
 From the repository root in PowerShell, using a new project name, send the following here-string to the packaged executable.
@@ -90,7 +96,7 @@ For a proposed cut, supply the same ops and revision to review as to validate. T
 
 The default measures the entire stereo mix. Supply `options.start` and `options.end` in project frames to narrow it. With a media ID the range is relative to the source at project FPS. The peak and RMS values are sample levels in dBFS before integer conversion or AAC encoding. Silence yields null levels. Each channel reports its peak frame, count of samples reaching or exceeding full scale and the first affected frame. These measurements do not estimate intersample peaks or integrated loudness.
 
-Supply up to 64 explicit frame numbers inside the range for picture statistics. `sample_width` defaults to 320 and accepts even values from 16 to 1280. The aspect ratio follows the project. Results include the actual sample size, mean RGB, mean luma and luma percentiles on an 8-bit scale. Near-black and near-white are fractions with weighted luma at most 5 or at least 250. Interpret them as estimates from the selected frames. Set `audio` to false for picture statistics only. Setting `options.preview` allows proxy sources. The request creates no project revision or persistent export.
+Supply up to 64 explicit frame numbers inside the range for picture statistics. `sample_width` defaults to 320 and accepts even values from 16 to 1280. The aspect ratio follows the project. Results include the actual sample size, mean RGB, mean luma and luma percentiles on an 8-bit scale. Near-black and near-white are fractions with weighted luma at most 5 or at least 250. Interpret them as estimates from the selected frames. Set `audio` to false for picture statistics only. Measurements prefer proxies. Use `original:true` for final sound and colour checks. The request creates no project revision or persistent export.
 
 ## Edit operations
 

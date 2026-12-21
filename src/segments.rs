@@ -55,6 +55,7 @@ pub(crate) fn proxy(
     draft: Option<&str>,
     out: &Path,
     cancel: &Cancel,
+    route: crate::proxy::Route,
 ) -> Result<()> {
     let fps = if (1.0..=240.).contains(&m.fps) {
         m.fps
@@ -68,7 +69,7 @@ pub(crate) fn proxy(
         .map(|v| fingerprint(v))
         .collect::<Result<Vec<_>>>()?;
     let key = serde_json::json!([
-        "video-v1",
+        route.key(),
         keys,
         fps,
         total,
@@ -89,45 +90,7 @@ pub(crate) fn proxy(
         } else {
             let tmp = tempfile::tempdir_in(&parts.root)?;
             let file = tmp.path().join("part.mp4");
-            let mut cmd = ff();
-            for path in inputs {
-                cmd.args(["-ss", &format!("{:.9}", at as f64 / fps), "-i"])
-                    .arg(path);
-            }
-            let tail = format!("fps={fps},tpad=stop_mode=clone:stop_duration=1,format=yuv420p");
-            if let Some(filter) = draft {
-                cmd.args([
-                    "-filter_complex",
-                    &format!("{filter},{tail}[v]"),
-                    "-map",
-                    "[v]",
-                ]);
-            } else {
-                cmd.args([
-                    "-map",
-                    "0:v:0",
-                    "-vf",
-                    &format!(
-                        "scale='min(iw,{})':-2:flags=fast_bilinear,{tail}",
-                        settings.proxy_width
-                    ),
-                ]);
-            }
-            cmd.args([
-                "-an",
-                "-frames:v",
-                &n.to_string(),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                &settings.crf.to_string(),
-                "-g",
-                "12",
-                "-threads",
-                if settings.battery { "1" } else { "3" },
-            ]);
+            let mut cmd = route.command(inputs, draft, settings, Some((at, n, fps)));
             encode_range(
                 &mut cmd,
                 &file,

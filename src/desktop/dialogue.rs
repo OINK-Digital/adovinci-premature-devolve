@@ -55,7 +55,7 @@ impl Editor {
         {
             self.assets.select(cue.media.clone());
             self.selected.clear();
-            self.player.source = Some(source);
+            self.player.view_source(source);
             self.player
                 .seek((cue.from_ms as f64 * self.p.settings.fps / 1000.).round() as i64);
         }
@@ -312,7 +312,7 @@ impl Editor {
                                 for c in src.clips.iter_mut().filter(|c|c.track=="V1"){c.params=view.clone()}
                                 self.player.invalidate();
                                 self.assets.select(id.into());
-                                self.player.source=Some(src);
+                                self.player.view_source(src);
                                 self.player.seek((seconds*self.p.settings.fps).round() as i64);
                         }
                         if ui.add_enabled(!d.video.is_empty(),Button::new("Add silent")).clicked(){

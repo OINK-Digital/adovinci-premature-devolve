@@ -366,7 +366,7 @@ impl Editor {
                     ui.checkbox(&mut settings.auto_proxy, "Generate proxies on import");
                     ui.checkbox(&mut settings.auto_transcribe,"Transcribe new recordings locally").on_hover_text("After proxy generation and indexing. For older recordings use Dialogue → Sources → Queue transcription.");
                     ui.add(DragValue::new(&mut settings.proxy_width).suffix(" px proxy"));
-                    ui.add(Slider::new(&mut settings.crf, 0..=51).text("Proxy CRF"));
+                    ui.add(Slider::new(&mut settings.crf, 0..=51).text("Proxy quality (CRF)")).on_hover_text("Lower values improve quality. Hardware encoders use an equivalent bitrate target. Zero uses software x264.");
                     ui.checkbox(&mut settings.battery, "Reduce background CPU");
                     if json!(settings) != json!(self.p.settings) || title != self.p.title {
                         // The default is omitted on disk, but patches must explicitly reset it.
@@ -573,9 +573,9 @@ impl Editor {
         );
         ui.checkbox(&mut v.replace, "Replace covered section");
         if ui.button("Record from playhead").clicked() {
-            v.at = self.player.frame;
+            v.at = self.player.sequence_frame();
             v.arm = Some(Instant::now() + Duration::from_secs(v.count as u64));
-            self.player.source = None;
+            self.player.return_to_sequence();
             self.player.seek(v.at);
             self.player.rate = 1.;
             self.player.repeat = false;
@@ -708,7 +708,7 @@ impl Editor {
                                     ),
                                 );
                                 if ui.link(tc(f, self.p.settings.fps)).clicked() {
-                                    self.player.source = None;
+                                    self.player.return_to_sequence();
                                     self.player.seek(f)
                                 }
                             });
@@ -803,7 +803,8 @@ impl Editor {
             "track": self.track,
             "fps": self.p.settings.fps,
             "frame": self.player.frame,
-            "monitor": "timeline"
+            "monitor": "timeline",
+            "sequence_frame":self.player.sequence_frame()
         });
         if let Some(m) = self.player.source.as_ref().and_then(|p| p.media.first()) {
             context["monitor"] = json!("source");
@@ -830,7 +831,7 @@ impl Editor {
 
 My brief sets the creative direction. Use your judgement wherever it leaves room.
 {scope}
-Use storyboards, transcripts and analysis to find footage. Watch and listen in context before choosing cuts. Transcripts can miss restarts and reactions.
+Use storyboards, transcripts and analysis to find footage. Prefer proxies and compact review clips. Use preview:true for intermediate renders. Request original:true only for checks requiring source detail or final exports. Watch and listen in context before choosing cuts. Transcripts can miss restarts and reactions.
 Before committing, watch and listen to the proposed sequence continuously against my brief. For local edits include neighbouring material. Audits and isolated cuts cannot establish how it plays.
 Open the review MP4 in a tool that presents picture and sound. Report any gaps in what you could see or hear.
 

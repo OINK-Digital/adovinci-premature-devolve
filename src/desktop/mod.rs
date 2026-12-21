@@ -325,7 +325,7 @@ impl Editor {
                     track: "A2".into(),
                     ..Default::default()
                 };
-                self.player.source = None;
+                self.player.return_to_sequence();
                 self.camera = None;
                 self.player.clear_picture();
                 self.player.rate = 1.;
@@ -375,9 +375,12 @@ impl Editor {
                             .any(|op| op["op"] == "settings" || self.player.source.as_ref()
                                 .is_some_and(|source| source.media.iter().any(|m| op["id"] == m.id)))
                     {
-                        self.player.source =
-                            self.p.asset(&id).and_then(|m| self.library_source(m)).ok();
-                        self.player.invalidate();
+                        if let Ok(source)=self.p.asset(&id).and_then(|m| self.library_source(m)) {
+                            self.player.source=Some(source);
+                            self.player.invalidate();
+                        } else {
+                            self.player.return_to_sequence();
+                        }
                     }
                 } else if action != "apply" || ops.iter().any(|op| match op["op"].as_str(){
                     Some("add_media"|"add_bin"|"title"|"note")=>false,
@@ -428,7 +431,7 @@ impl Editor {
                     if q.revision != self.p.revision {
                         self.p = q;
                         self.selected.clear();
-                        self.player.source = None;
+                        self.player.return_to_sequence();
                         self.player.dirty = true;
                         self.status =
                             format!("Loaded external edit   /   Revision {}", self.p.revision)
@@ -834,7 +837,7 @@ impl eframe::App for Editor {
         self.native.take();
     }
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        if !self.player.playing && let Some(native)=self.native.as_mut() && native.active() {
+        if !self.player.playing && !self.player.direct_scrub() && let Some(native)=self.native.as_mut() && native.active() {
             native.stop();
             self.player.native_picture=None;
             if !self.player.scrubbing() { self.player.dirty=true; }
@@ -969,7 +972,7 @@ impl eframe::App for Editor {
             self.player.native_picture=None;
             self.player.invalidate();
         }
-        if !matches!(direct, Some(Ok(true))) {
+        if self.player.direct_scrub() || !matches!(direct, Some(Ok(true))) {
             self.player.tick(ctx,store,&self.p,self.camera.as_ref().map(|g| &g.clip));
         }
         TopBottomPanel::bottom("sequence")
@@ -1091,6 +1094,9 @@ impl Editor {
                 if self.paused { "Paused" } else { "Active" },
                 job.name
             ));
+            if let Some(encoder) = job.cancel.proxy_encoder() {
+                ui.small(encoder);
+            }
             ui.add(ProgressBar::new(job.progress as f32).show_percentage());
         } else {
             ui.label(&self.status);

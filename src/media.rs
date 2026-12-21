@@ -260,9 +260,26 @@ pub struct Control {
     restored: AtomicU32,
     native_runs: AtomicU32,
     fallback_runs: AtomicU32,
+    proxy_encoder: std::sync::Mutex<Option<(&'static str, bool)>>,
 }
 pub type Cancel = Arc<Control>;
 impl Control {
+    pub(crate) fn set_proxy_encoder(&self, encoder: &'static str, surfaces: bool) {
+        *self.proxy_encoder.lock().unwrap() = Some((encoder, surfaces));
+    }
+    pub fn proxy_encoder(&self) -> Option<String> {
+        self.proxy_encoder
+            .lock()
+            .unwrap()
+            .map(|(encoder, surfaces)| {
+                let mode = if surfaces {
+                    "hardware scaling"
+                } else {
+                    "software scaling"
+                };
+                format!("{encoder} · {mode}")
+            })
+    }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release)
     }
@@ -655,6 +672,7 @@ pub fn probe(store: &Store, path: &Path) -> Result<Media> {
 }
 /// Drain a fragmented MP4 into a private file. When the reader waits, the bounded
 /// OS pipe fills and FFmpeg stops producing packets without losing encoder state.
+#[cfg(test)]
 fn encode_proxy(cmd: &mut Command, path: &Path, duration: f64, cancel: &Cancel) -> Result<()> {
     encode_range(cmd, path, duration, cancel, 0., 1.)
 }
@@ -792,51 +810,16 @@ pub fn prepare(
         fs::rename(dest, &target)?;
         m.sphere = s.relative(&target);
     }
-    let source = s.locate(&m, false)?;
     if !force && s.resolve(&m.proxy).is_file() {
         return Ok(json!({"sphere":m.sphere,"proxy":m.proxy}));
     }
+    let source = s.locate(&m, false)?;
     let width = settings.proxy_width;
     let crf = settings.crf;
     let dest = dir.join(format!("p-{width}-{crf}-{}.mp4", uid()));
     let tmp = tempfile::tempdir_in(&dir)?;
     let output = tmp.path().join("preview.mp4");
-    let mut c = ff();
-    c.arg("-i").arg(&source).args([
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-        "-vf",
-        &format!("scale='min(iw,{width})':-2:flags=fast_bilinear,format=yuv420p"),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        &crf.to_string(),
-        "-g",
-        "12",
-        "-threads",
-        if settings.battery { "1" } else { "3" },
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-    ]);
-    if m.audio {
-        c.args(["-af", "aresample=async=1:first_pts=0"]);
-    }
-    if m.duration > 15. {
-        crate::segments::proxy(s, &m, settings, &[&source], None, &output, cancel)?;
-    } else {
-        encode_proxy(&mut c, &output, m.duration, cancel)?;
-    }
-    let info = inspect(s, &output)?;
-    ensure!(
-        info.audio == m.audio && (info.duration - m.duration).abs() < 0.25,
-        "proxy has inconsistent duration or audio"
-    );
+    crate::proxy::generate(s, &m, settings, &[&source], None, &output, cancel)?;
     fs::rename(output, &dest)?;
     register_proxy(&dest)?;
     Ok(json!({"sphere":m.sphere,"proxy":s.relative(&dest)}))
@@ -879,11 +862,8 @@ pub fn draft_sphere(s: &Store, m: &Media, settings: &Settings, cancel: &Cancel) 
             }
         }
     }
-    let mut cmd = ff();
-    cmd.arg("-i").arg(&input);
     let second = layout.is_none() && !m.lens.is_empty() && m.width == m.height;
     if second {
-        cmd.arg("-i").arg(s.resolve(&m.lens));
         layout = Some("[0:v:0][1:v:0]hstack=inputs=2,".into())
     }
     let layout =
@@ -894,45 +874,13 @@ pub fn draft_sphere(s: &Store, m: &Media, settings: &Settings, cancel: &Cancel) 
     fs::create_dir_all(&dir)?;
     let tmp = tempfile::tempdir_in(&dir)?;
     let dest = tmp.path().join("draft.mp4");
-    cmd.args([
-        "-filter_complex",
-        &format!("{layout}v360=input=dfisheye:output=e:w={width}:h={height},format=yuv420p[v]"),
-        "-map",
-        "[v]",
-        "-map",
-        "0:a:0?",
-        "-c:v",
-        "libx264",
-        "-threads",
-        "2",
-        "-preset",
-        "veryfast",
-        "-crf",
-        &settings.crf.to_string(),
-        "-g",
-        "12",
-        "-c:a",
-        "aac",
-    ]);
-    if m.audio {
-        cmd.args(["-af", "aresample=async=1:first_pts=0"]);
+    let lens = s.resolve(&m.lens);
+    let mut inputs = vec![input.as_path()];
+    if second {
+        inputs.push(&lens);
     }
-    if m.duration > 15. {
-        let lens = s.resolve(&m.lens);
-        let mut inputs = vec![input.as_path()];
-        if second {
-            inputs.push(&lens)
-        }
-        let filter = format!("{layout}v360=input=dfisheye:output=e:w={width}:h={height}");
-        crate::segments::proxy(s, m, settings, &inputs, Some(&filter), &dest, cancel)?;
-    } else {
-        encode_proxy(&mut cmd, &dest, m.duration, cancel)?;
-    }
-    let out = inspect(s, &dest)?;
-    ensure!(
-        (out.duration - m.duration).abs() < 0.25 && out.width == out.height * 2,
-        "invalid draft sphere"
-    );
+    let filter = format!("{layout}v360=input=dfisheye:output=e:w={width}:h={height}");
+    crate::proxy::generate(s, m, settings, &inputs, Some(&filter), &dest, cancel)?;
     let path = dir.join(format!("draft-{}.mp4", uid()));
     fs::rename(dest, &path)?;
     register_proxy(&path)?;

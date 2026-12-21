@@ -148,7 +148,7 @@ pub fn request(
             m.width > 0 && t >= 0. && t < m.duration,
             "select a frame inside the recording"
         );
-        let path = s.locate(m, req["preview"] == true)?;
+        let path = s.locate(m, crate::api::prefer_proxy(req))?;
         let dir = cache(s, m);
         fs::create_dir_all(&dir)?;
         let out = dir.join(format!("frame-{}-{}.png", fingerprint(&path)?, t.to_bits()));
@@ -161,14 +161,14 @@ pub fn request(
             }
             run(
                 c.arg("-i")
-                    .arg(path)
+                    .arg(&path)
                     .args(["-frames:v", "1", "-an"])
                     .arg(&file),
                 cancel,
             )?;
             write(&out, &fs::read(file)?, true)?;
         }
-        return Ok(json!({"path":out,"seconds":t}));
+        return Ok(json!({"path":out,"seconds":t,"proxy":path == s.resolve(&m.proxy)}));
     }
     if !id.is_empty() {
         ensure!(p.asset(id)?.width > 0, "video required");
@@ -190,7 +190,19 @@ pub fn request(
         let cached = fs::read(dir.join("index.json"))
             .ok()
             .and_then(|d| serde_json::from_slice::<Value>(&d).ok())
-            .filter(|v| v["original"] == m.fingerprint && complete(&dir, v));
+            .filter(|v| {
+                if v["original"] != m.fingerprint || !complete(&dir, v) {
+                    return false;
+                }
+                let preview = crate::api::prefer_proxy(req);
+                if preview && !s.resolve(&m.proxy).is_file() {
+                    // Existing sheets remain usable offline.
+                    return true;
+                }
+                s.locate(m, preview)
+                    .and_then(|path| fingerprint(&path))
+                    .is_ok_and(|hash| v["fingerprint"] == hash)
+            });
         let data = match cached {
             Some(v) => v,
             None => match analyze(s, m, cancel) {

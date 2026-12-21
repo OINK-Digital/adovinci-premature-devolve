@@ -32,6 +32,9 @@ impl Session {
             }
             let mut result = job.result.lock().unwrap().clone();
             if result["state"] == "running" {
+                if let Some(encoder) = job.cancel.proxy_encoder() {
+                    result["proxy_encoder"] = json!(encoder);
+                }
                 if job.cancel.paused() {
                     result["state"] = json!("paused")
                 }

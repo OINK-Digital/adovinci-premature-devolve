@@ -195,7 +195,16 @@ impl Editor {
             frame = (f as f64 * (end - 1) as f64).round() as i64;
             if seek.dragged() {
                 if let Some(store) = &self.store {
-                    self.player.scrub_to(ui.ctx(), store, &self.p, frame);
+                    let direct = self.native.is_some()
+                        && self.scope == "Picture"
+                        && self.player.prefs.native_source
+                        && self
+                            .player
+                            .source
+                            .as_ref()
+                            .is_some_and(crate::native::plain);
+                    self.player
+                        .scrub_to(ui.ctx(), store, &self.p, frame, direct);
                 }
             } else if seek.clicked() {
                 self.player.seek(frame);

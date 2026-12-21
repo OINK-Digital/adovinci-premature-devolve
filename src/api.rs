@@ -39,6 +39,10 @@ pub fn attach(s: &Store, m: &Media, key: &str, path: &Path) -> Result<Value> {
     }
     Ok(json!({"op":"media","id":m.id,"value":{(key):candidate.path}}))
 }
+pub(crate) fn prefer_proxy(req: &Value) -> bool {
+    req["original"] != true && req["preview"] != false && req["options"]["preview"] != false
+}
+
 pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) -> Result<Value> {
     let action = req["action"].as_str().context("action required")?;
     if action == "create" {
@@ -57,6 +61,18 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
     }
     let mut p = s.read()?;
     p.register_refs();
+    // These read-only actions also spawn nested scans. Restrict only this
+    // request's project snapshot so every scan uses the same source.
+    if !prefer_proxy(req)
+        && matches!(
+            action,
+            "analyze" | "transcribe" | "audio_analysis" | "storyboard"
+        )
+    {
+        for media in &mut p.media {
+            media.proxy.clear();
+        }
+    }
     let mut request = req.clone();
     crate::editorial::resolve(&p, &mut request)?;
     if matches!(
@@ -206,7 +222,12 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
             }
         }
         "transcribe" => {
-            let v = crate::speech::transcribe(s, p.asset(id)?, cancel, req["force"] == true)?;
+            let v = crate::speech::transcribe(
+                s,
+                p.asset(id)?,
+                cancel,
+                req["force"] == true || !prefer_proxy(req),
+            )?;
             if req["summary"] == true {
                 Ok(json!({"id":id,"cues":v["transcription"].as_array().map_or(0,Vec::len)}))
             } else {
@@ -224,7 +245,10 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
             } else {
                 prepare(s, p.asset(id)?, &p.settings, cancel, req["force"] == true)?
             };
-            commit(&[json!({"op":"media","id":id,"value":v})])
+            let mut result = commit(&[json!({"op":"media","id":id,"value":v})])?;
+            result["proxy_encoder"] =
+                json!(cancel.proxy_encoder().unwrap_or_else(|| "reused".into()));
+            Ok(result)
         }
         "cleanup" => Ok(json!({"bytes":s.clear_unused(rev()?)?})),
         "relink" => {
@@ -293,8 +317,11 @@ pub fn call(s: &Store, req: &Value, cancel: &Cancel, progress: impl FnMut(f64)) 
             )
         }
         "render" | "measure" => {
-            let o: Output =
+            let mut o: Output =
                 serde_json::from_value(req.get("options").cloned().unwrap_or(json!({})))?;
+            // Render is also the final export endpoint. Only opt into proxies there for preview exports.
+            o.preview =
+                prefer_proxy(req) && (action == "measure" || o.preview || req["preview"] == true);
             let mut q = if !id.is_empty() {
                 source(&p, p.asset(id)?)?
             } else {

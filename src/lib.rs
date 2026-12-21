@@ -13,6 +13,7 @@ pub mod media;
 pub mod model;
 pub mod recording;
 pub mod processing;
+mod proxy;
 pub mod render;
 pub mod review;
 mod segments;

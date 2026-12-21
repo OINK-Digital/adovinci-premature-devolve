@@ -165,39 +165,10 @@ pub fn stream_blocks(
     let dir = tempfile::tempdir()?;
     let fps = p.settings.fps;
     let samples_at = |at| 2 * sample_span(start, at, fps, 48000.) as usize;
-    let pcm = if !audio {
-        Vec::new()
-    } else if !p.clips.iter().any(|x| {
-        !x.disabled
-            && x.start < o.end
-            && x.end() > start
-            && p.track(&x.track)
-                .is_ok_and(|t| t.kind == "audio" && !t.mute)
-    }) {
-        vec![0; samples_at(o.end) * 4]
+    let pcm = if audio {
+        monitor_pcm(s, p, &o, dir.path(), cancel)?
     } else {
-        let mut c = ff();
-        c.current_dir(dir.path())
-            .args(["-filter_complex_threads", "2"]);
-        make_graph(
-            s,
-            p,
-            &o,
-            dir.path(),
-            &mut c,
-            "wav",
-            start,
-            Some(Decode::Cpu),
-            None,
-        )?;
-        let expected = samples_at(o.end) * 4;
-        let raw = preview_rgb(
-            c.args(["-ac", "2", "-f", "f32le", "pipe:1"]),
-            cancel,
-            expected,
-        )?;
-        ensure!(raw.len() == expected, "Incomplete monitor audio at {start}");
-        raw
+        vec![]
     };
     let mut mode = preferred();
     let mut done = 0;
@@ -308,4 +279,50 @@ pub fn stream_blocks(
             }
         }
     }
+}
+
+fn monitor_pcm(s: &Store, p: &Project, o: &Output, dir: &Path, cancel: &Cancel) -> Result<Vec<u8>> {
+    let start = o.start;
+    let expected = sample_span(start, o.end, p.settings.fps, 48000.) as usize * 8;
+    let pcm = if !p.clips.iter().any(|x| {
+        !x.disabled
+            && x.start < o.end
+            && x.end() > start
+            && p.track(&x.track)
+                .is_ok_and(|t| t.kind == "audio" && !t.mute)
+    }) {
+        vec![0; expected]
+    } else {
+        let mut c = ff();
+        c.current_dir(dir).args(["-filter_complex_threads", "2"]);
+        make_graph(s, p, o, dir, &mut c, "wav", start, Some(Decode::Cpu), None)?;
+        let raw = preview_rgb(
+            c.args(["-ac", "2", "-f", "f32le", "pipe:1"]),
+            cancel,
+            expected,
+        )?;
+        ensure!(raw.len() == expected, "Incomplete monitor audio at {start}");
+        raw
+    };
+    Ok(pcm)
+}
+pub fn scrub_samples(
+    s: &Store,
+    p: &Project,
+    start: i64,
+    count: i64,
+    proxy: bool,
+    cancel: &Cancel,
+) -> Result<Vec<f32>> {
+    let dir = tempfile::tempdir()?;
+    let o = Output {
+        start,
+        end: start + count,
+        preview: proxy,
+        ..Default::default()
+    };
+    Ok(monitor_pcm(s, p, &o, dir.path(), cancel)?
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect())
 }

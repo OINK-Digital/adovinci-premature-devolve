@@ -149,7 +149,7 @@ pub fn prepare(
         width,
         height,
         fps: fps.min(30.),
-        preview: req["original"] != true,
+        preview: crate::api::prefer_proxy(req),
         crf: 23,
         kbps: 128,
         ..Default::default()

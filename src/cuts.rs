@@ -179,7 +179,7 @@ fn audit(
         }
     }
     if req["measure"] == true && p.end() > 0 {
-        let preview = req["original"] != true;
+        let preview = crate::api::prefer_proxy(req);
         let audio = crate::measure::measure(
             s,
             p,
@@ -412,7 +412,7 @@ pub fn request(
             width,
             height,
             fps: fps.min(30.),
-            preview: req["original"] != true,
+            preview: crate::api::prefer_proxy(req),
             crf: 23,
             kbps: 128,
             ..Default::default()

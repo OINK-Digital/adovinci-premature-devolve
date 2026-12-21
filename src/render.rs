@@ -302,7 +302,7 @@ pub fn sample_span(start: i64, end: i64, fps: f64, rate: f64) -> i64 {
 mod native;
 pub use native::native_available;
 mod playback;
-pub use playback::{monitor_frames, stream_blocks};
+pub use playback::{monitor_frames, scrub_samples, stream_blocks};
 
 fn graph(
     s: &Store,

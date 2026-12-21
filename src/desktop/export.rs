@@ -395,7 +395,7 @@ impl Editor {
         });
         let still = self.format == "png";
         let video = matches!(self.format.as_str(), "mp4" | "mov");
-        let frame = self.player.frame.clamp(0, last);
+        let frame = self.player.sequence_frame().clamp(0, last);
         ui.separator();
         if still {
             ui.label(format!(

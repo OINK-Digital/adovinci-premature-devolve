@@ -1,9 +1,7 @@
 use super::*;
 impl Editor {
     pub(super) fn sequence(&mut self) {
-        if self.player.source.take().is_some() {
-            self.player.seek(0)
-        }
+        self.player.return_to_sequence();
     }
     fn select(&mut self, c: &Clip, multi: bool) {
         self.isolated = false;
@@ -36,7 +34,7 @@ impl Editor {
             self.status = "Switch back to Sequence to edit the timeline".into();
             return;
         }
-        let play = self.player.frame;
+        let play = self.player.sequence_frame();
         let together = self.linked && !self.isolated;
         let action = if action == "link toggle" {
             if self.selected.iter().any(|id| {
@@ -311,7 +309,7 @@ impl Editor {
             }
             return;
         }
-        let f = self.player.frame;
+        let f = self.player.sequence_frame();
         if pressed(Key::Escape) {
             self.drag = None;
             self.box_select = None;
@@ -357,16 +355,16 @@ impl Editor {
             self.player.rate = 1.
         }
         if pressed(Key::ArrowLeft) {
-            self.player.seek(f - if mods.shift { 10 } else { 1 })
+            self.player.seek(self.player.frame - if mods.shift { 10 } else { 1 })
         }
         if pressed(Key::ArrowRight) {
-            self.player.seek(f + if mods.shift { 10 } else { 1 })
+            self.player.seek(self.player.frame + if mods.shift { 10 } else { 1 })
         }
         if pressed(Key::Home) {
             self.player.seek(0)
         }
         if pressed(Key::End) {
-            self.player.seek(self.p.end() - 1)
+            self.player.seek(self.player.source.as_ref().unwrap_or(&self.p).end() - 1)
         }
         if pressed(Key::Delete) || pressed(Key::Backspace) {
             self.cut(if mods.shift { "ripple" } else { "delete" })
@@ -448,7 +446,7 @@ impl Editor {
         }
         let mut best = None;
         let mut dist = 9.;
-        for edge in [0, self.player.frame]
+        for edge in [0, self.player.sequence_frame()]
             .into_iter()
             .chain(self.p.markers.iter().map(|m| m.frame))
             .chain(self.p.range.into_iter().flatten())
@@ -592,7 +590,7 @@ impl Editor {
         let last_z = ui.data_mut(|d| d.get_temp::<f32>(Id::new("sequence_zoom")));
         if last_z.is_some_and(|v| v != z) && self.scroll_x.is_none() {
             self.scroll_x = Some(
-                (self.player.frame as f32 * z - (ui.available_width() - GUTTER) * 0.4).max(0.),
+                (self.player.sequence_frame() as f32 * z - (ui.available_width() - GUTTER) * 0.4).max(0.),
             );
         }
         ui.data_mut(|d| d.insert_temp(Id::new("sequence_zoom"), z));
@@ -621,7 +619,7 @@ impl Editor {
         }
         let solo = tracks.iter().any(|t| t.kind == "audio" && t.solo);
         let height = tracks.iter().map(|t| t.height).sum::<f32>() + 3.;
-        let mut width = (self.p.end().max(self.player.frame) as f32 * z + GUTTER + 500.)
+        let mut width = (self.p.end().max(self.player.sequence_frame()) as f32 * z + GUTTER + 500.)
             .max(ui.available_width() - 14.);
         if self.drag.is_some() || DragAndDrop::has_payload_of_type::<String>(ui.ctx()) {
             let offset = self.scroll_x.unwrap_or_else(|| {
@@ -676,7 +674,7 @@ impl Editor {
                 },
             );
             head_paint.vline(
-                rail.left() + self.player.frame as f32 * z / total * rail.width(),
+                rail.left() + self.player.sequence_frame() as f32 * z / total * rail.width(),
                 rail.y_range(),
                 Stroke::new(2_f32, CORAL),
             );
@@ -703,8 +701,8 @@ impl Editor {
             ticks.min.x = left + GUTTER;
             ticks.max.x = clip_rect.right();
             let tick = head_paint.with_clip_rect(ticks);
-            let px = x_at(self.player.frame);
-            let display = tc(self.player.frame, fps);
+            let px = x_at(self.player.sequence_frame());
+            let display = tc(self.player.sequence_frame(), fps);
             head_paint.text(
                 head.left_center() + vec2(10., 0.),
                 Align2::LEFT_CENTER,
@@ -1303,7 +1301,7 @@ impl Editor {
                 && !navigate.dragged()
                 && (px < ticks.left() || px > ticks.right())
             {
-                self.scroll_x = Some((self.player.frame as f32 * z - ticks.width() * 0.2).max(0.));
+                self.scroll_x = Some((self.player.sequence_frame() as f32 * z - ticks.width() * 0.2).max(0.));
             }
         };
         area.show_viewport(ui, draw);
@@ -1315,7 +1313,7 @@ impl Editor {
             self.sequence();
             if ruler.dragged() || ruler.is_pointer_button_down_on() {
                 self.player
-                    .scrub_to(ui.ctx(), self.store.as_ref().unwrap(), &self.p, f);
+                    .scrub_to(ui.ctx(), self.store.as_ref().unwrap(), &self.p, f,false);
             } else {
                 self.player.seek(f)
             }
