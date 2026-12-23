@@ -3,9 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 for tool in cargo ffmpeg ffprobe codesign; do command -v "$tool" >/dev/null; done
+case "${1:-}" in
+    "") ;;
+    --with-studio-model) bash scripts/install-studio-macos.sh --model-only ;;
+    *) echo "Usage: bash $0 [--with-studio-model]" >&2; exit 2 ;;
+esac
 target=aarch64-apple-darwin
 cargo build --release --locked --target "$target"
-app=dist/AdoVinci.app
+app="${ADOVINCI_APP_PATH:-dist/AdoVinci.app}"
 if [[ -e "$app" ]]; then
     echo "Move the previous $app out of dist before packaging to avoid including old files." >&2
     exit 1
@@ -17,7 +22,11 @@ cp docs/AGENT-GUIDE.md "$app/Contents/Resources/docs/"
 cp docs/images/{open-project,codex-button,editing-brief}.png "$app/Contents/Resources/docs/images/"
 cp LICENSE README.md "$app/Contents/Resources/"
 cp docs/{API,EDITORIAL,MACOS,STATUS,THIRD_PARTY,PLAN,brief}.md docs/WINDOWS-NOTICES.txt "$app/Contents/Resources/docs/"
-cp scripts/install-transcription-macos.sh "$app/Contents/Resources/scripts/"
+cp scripts/install-{transcription,studio}-macos.sh "$app/Contents/Resources/scripts/"
+if [[ "${1:-}" == --with-studio-model ]]; then
+    mkdir -p "$app/Contents/Resources/models"
+    install -m 644 "$HOME/.adovinci/models/rvm_mobilenetv3_fp32.onnx" "$app/Contents/Resources/models/"
+fi
 cp "target/$target/release/adovinci" "$app/Contents/MacOS/adovinci"
 cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -33,6 +42,10 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 <key>NSMicrophoneUsageDescription</key><string>Record commentary into your current editing project.</string>
 </dict></plist>
 PLIST
+helper="$app/Contents/MacOS/ado-screen"
+clang -O2 -fobjc-arc -mmacosx-version-min=14.0 native/screen-macos.m \
+    -framework AppKit -framework AVFoundation -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -o "$helper"
+codesign --force --sign - "$helper"
 # Optional native playback libraries use Homebrew on the experimental Mac build.
 if command -v brew >/dev/null && sdk=$(brew --prefix ffmpeg-full) && [[ -f "$sdk/include/libavfilter/avfilter.h" ]]; then
     mkdir -p "$app/Contents/Frameworks"
@@ -42,5 +55,8 @@ if command -v brew >/dev/null && sdk=$(brew --prefix ffmpeg-full) && [[ -f "$sdk
     codesign --force --sign - "$app/Contents/Frameworks/ado-video.dylib"
 fi
 codesign --force --sign - "$app"
-ditto -c -k --keepParent "$app" dist/AdoVinci-macos-arm64.zip
+codesign --verify --deep --strict "$app"
+if [[ -z "${ADOVINCI_APP_PATH:-}" ]]; then
+    ditto -c -k --keepParent "$app" dist/AdoVinci-macos-arm64.zip
+fi
 echo "$app"

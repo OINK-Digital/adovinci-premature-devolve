@@ -51,7 +51,9 @@ Open **Record**, select a display or window, webcam and microphone, and click **
 - Stop, name the take and choose **Save to media library**. The sequence stays unchanged. Double-click the recording to preview it. Drag it to a video lane to place linked sources, or expand the arrow to select individual parts. Ctrl-click parts for a subset. Silent drop omits sound from video placements. Select a placed webcam clip and open **Paint and adjust mask** for reversible corrections. The recorded mask stays separate from the original webcam. There is no automatic second pass.
 - Keep the project’s `.ado.data/Recordings` folder with the project. It contains the original room footage, audio and masks. **Keep files only** skips library registration. **Recover take** reopens a Studio folder with a layout and readable media. Recording uses 30 fps with a screen long edge up to 1920 pixels and a 1280 × 720 camera canvas.
 
-Studio uses Python 3, NumPy, OpenCV and FFmpeg. Background removal uses [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) with `~/.adovinci/models/rvm_mobilenetv3_fp32.onnx` and ONNX Runtime. Windows checks `~/.adovinci/studio-dml` for DirectML before using the default runtime. The app does not fetch models automatically. The experimental Mac path uses AVFoundation for displays and webcams. Window selection and desktop audio are Windows-only.
+On macOS, run `bash scripts/install-studio-macos.sh` from the checkout to install the Python packages and verified background removal model. See [Mac setup](docs/MACOS.md#recording-studio) for prerequisites and packaging.
+
+Studio uses Python 3, NumPy, OpenCV and FFmpeg. Background removal uses [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) with `~/.adovinci/models/rvm_mobilenetv3_fp32.onnx` and ONNX Runtime. Windows checks `~/.adovinci/studio-dml` for DirectML before using the default runtime. The app does not fetch models automatically. On macOS 14 and later, the packaged app uses the system sharing picker for displays and AVFoundation for webcams. Window selection and desktop audio are Windows-only.
 
 #### Where recordings are saved
 

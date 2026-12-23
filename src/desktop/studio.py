@@ -12,10 +12,19 @@ import threading
 import time
 
 WIN = sys.platform == "win32"
+SCREEN_HELPER = os.environ.get("ADOVINCI_SCREEN_HELPER") if sys.platform == "darwin" else None
+if SCREEN_HELPER:
+    import platform
+    if int(platform.mac_ver()[0].split(".")[0]) < 14:
+        SCREEN_HELPER = None
 FF = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n"]
 OPTIONS = {"creationflags": sp.CREATE_NO_WINDOW} if WIN else {}
 BASE = Path.home() / ".adovinci"
 MODEL = BASE / "models" / "rvm_mobilenetv3_fp32.onnx"
+if sys.platform == "darwin" and os.environ.get("ADOVINCI_BUNDLED_MODELS"):
+    bundled = Path(os.environ["ADOVINCI_BUNDLED_MODELS"]) / MODEL.name
+    if bundled.is_file():
+        MODEL = bundled
 if WIN and (BASE / "studio-dml").is_dir():
     sys.path.insert(0, str(BASE / "studio-dml"))
 output_lock = threading.Lock()
@@ -48,8 +57,15 @@ def devices():
     elif sys.platform == "darwin":
         for idx, name in re.findall(r"\[(\d+)\] (.+)", log.split("AVFoundation audio")[0]):
             target = screens if "Capture screen" in name else cameras
-            target.append([name, ["-f", "avfoundation", "-framerate", "30",
-                                  "-capture_cursor", "1", "-i", idx + ":none"]])
+            args = ["-f", "avfoundation", "-framerate", "30"]
+            if target is cameras:
+                # Use the first supported FaceTime format from the original working capture.
+                args += ["-pixel_format", "uyvy422", "-probesize", "32", "-analyzeduration", "1"]
+            else:
+                args += ["-pixel_format", "nv12", "-capture_cursor", "1"]
+            target.append([name, args + ["-i", idx + ":none"]])
+        if SCREEN_HELPER:
+            screens = [["Choose display on preview", ["mac-picker"]]]
     else:
         raise RuntimeError("Capture requires Windows or macOS")
     print(json.dumps(dict(cameras=cameras, screens=screens, model=MODEL.is_file())))
@@ -145,9 +161,13 @@ class Source:
         w, h = size
         vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
-        self.proc = sp.Popen(FF + args + ["-an", "-vf", vf, "-pix_fmt", "yuv420p",
-                            "-fps_mode", "passthrough", "-f", "rawvideo", "-"],
-                            stdout=sp.PIPE, **OPTIONS)
+        self.picker = tag == b"S" and args == ["mac-picker"] and bool(SCREEN_HELPER)
+        if self.picker:
+            cmd = [SCREEN_HELPER, str(w), str(h)]
+        else:
+            cmd = FF + args + ["-an", "-vf", vf, "-pix_fmt", "yuv420p",
+                               "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+        self.proc = sp.Popen(cmd, stdout=sp.PIPE, **OPTIONS)
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
 
@@ -198,6 +218,33 @@ def capture(config):
                 line, pending = pending.split(b"\n", 1)
                 commands.put(json.loads(line))
         commands.put({"quit": True})
+
+    def camera_access():
+        # Permission dialogs run outside the first-frame timeout. Disconnect still works.
+        check = sp.Popen([SCREEN_HELPER, "--camera-access"], stdin=sp.DEVNULL)
+        try:
+            while check.poll() is None:
+                try:
+                    msg = commands.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                if msg.get("quit"):
+                    return False
+                if "preview" in msg:
+                    state["preview"] = msg["preview"]
+                if "matte" in msg:
+                    config.update(msg)
+            if check.returncode == 4:
+                raise RuntimeError("Webcam access denied. Enable AdoVinci in System Settings → Privacy & Security → Camera.")
+            if check.returncode == 5:
+                raise RuntimeError("Webcam use is restricted by macOS.")
+            if check.returncode:
+                raise RuntimeError(f"Webcam permission check failed (exit {check.returncode}).")
+            return True
+        finally:
+            if check.poll() is None:
+                check.kill()
+            check.wait()
 
     def segment(cam):
         predict = None
@@ -294,22 +341,56 @@ def capture(config):
 
     start = paused = None
     index = 0
+    threading.Thread(target=control, daemon=True).start()
+    if config["camera"] and SCREEN_HELPER and not camera_access():
+        packet(b"D")
+        return
+    pending_picker = config["screen"] == ["mac-picker"] and bool(config["camera"])
     try:
-        if config["screen"]:
+        if config["screen"] and not pending_picker:
             sources.append(Source(config["screen"], config["size"], b"S"))
         if config["camera"]:
             sources.append(Source(config["camera"], (1280, 720), b"C"))
             launch(segment, sources[-1])
-        threading.Thread(target=control, daemon=True).start()
         if WIN and config.get("hotkeys"):
             launch(hotkeys, stop)
         launch(preview)
         while True:
             if not errors.empty():
                 raise RuntimeError(errors.get())
+            if pending_picker and sources[0].frame is not None:
+                sources.append(Source(config["screen"], config["size"], b"S"))
+                pending_picker = False
             for src in sources:
-                if src.proc.poll() is not None or time.monotonic() - src.updated > 10:
-                    raise RuntimeError("Screen or webcam stopped delivering frames")
+                status = src.proc.poll()
+                if src.picker:
+                    # Picking a display can take time. A static display may emit no new frames.
+                    if status is None:
+                        continue
+                    if start is None and config["camera"]:
+                        # Keep the live camera. Do not record a partial take or a frozen screen.
+                        sources.remove(src)
+                        src.reader.join()
+                        src.proc.stdout.close()
+                        reason = "Screen selection cancelled" if status == 2 else "Screen sharing ended"
+                        packet(b"W", (reason + ". Webcam preview is still live. Disconnect to choose sources again.").encode())
+                        break
+                    if status == 2:
+                        raise RuntimeError("Screen selection cancelled. Start preview to choose a display.")
+                    if status == 3:
+                        raise RuntimeError("Screen sharing returned an unexpected frame format.")
+                    raise RuntimeError("Screen sharing ended. Start preview to share again.")
+                timeout = 30 if src.tag == b"C" and src.frame is None and sys.platform == "darwin" else 10
+                if status is not None or time.monotonic() - src.updated > timeout:
+                    name = "Screen" if src.tag == b"S" else "Webcam"
+                    reason = ("did not start" if src.frame is None else "stopped delivering frames")
+                    hint = ""
+                    if sys.platform == "darwin":
+                        detail = f"exit {status}" if status is not None else f"no frames for {timeout}s"
+                        hint = f" ({detail})."
+                        if src.tag == b"C":
+                            hint += " Close any other camera app and retry preview."
+                    raise RuntimeError(f"{name} {reason}{hint}")
             try:
                 msg = commands.get(timeout=.008 if start is not None else .08)
             except queue.Empty:
@@ -331,6 +412,8 @@ def capture(config):
                     start += now-paused
                     paused = None
             if "record" in msg and start is None:
+                if config["screen"] and not any(src.tag == b"S" for src in sources):
+                    raise RuntimeError("Screen sharing ended before recording started.")
                 folder = Path(msg["record"])
                 masked = config["camera"] and config["matte"]
                 if masked and state["pair"] is None:

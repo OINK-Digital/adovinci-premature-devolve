@@ -15,26 +15,26 @@ ffmpeg -version
 ffprobe -version
 ffmpeg -hide_banner -filters | grep -E 'drawtext|v360|zscale'
 ffmpeg -hide_banner -encoders | grep -E 'libx264|libx265|videotoolbox'
+bash scripts/install-studio-macos.sh  # for Recording Studio
 bash scripts/package-macos.sh
 open dist/AdoVinci.app
 ```
 
 Expect `arm64` from the first command. The standard Homebrew location is assumed. Check for drawtext, v360, zscale and both software encoders. The app looks in the [ffmpeg-full](https://formulae.brew.sh/formula/ffmpeg-full) directory before the general Homebrew bin directory because Finder may not inherit Terminal's PATH.
 
-The script creates a locally signed app and a ZIP in `dist`. Move any previous app out of that folder before repackaging. If Finder launch fails, run `dist/AdoVinci.app/Contents/MacOS/adovinci` from Terminal to see errors. The ad hoc signature is for local development. Public distribution still needs a dependency review, Developer ID signing with the hardened runtime, [Apple notarisation](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) and ticket stapling.
+The script creates a locally signed app and a ZIP in `dist`. Set `ADOVINCI_APP_PATH` to an unused absolute path ending in `AdoVinci.app` for an app-only build without a ZIP. Move any previous app out of that folder before repackaging. If Finder launch fails, run `dist/AdoVinci.app/Contents/MacOS/adovinci` from Terminal to see errors. The ad hoc signature is for local development. Public distribution still needs a dependency review, Developer ID signing with the hardened runtime, [Apple notarisation](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) and ticket stapling.
 
 ## Recording Studio
 
-The experimental Mac capture path uses FFmpeg's AVFoundation inputs for cameras and displays. Allow camera, microphone and screen recording access when prompted. Individual window capture and playback audio recording are currently Windows-only.
+In the packaged app on macOS 14 or later, enable Screen and click Start preview. If Webcam is enabled, allow camera access and wait for the first camera frame. Then select the display in the macOS sharing picker. If you cancel the picker during preview, the webcam stays live. Disconnect sources to reselect the display or switch to camera only. Each new preview uses a fresh sharing session. Disconnect sources to stop sharing. For webcam only, uncheck Screen. Cameras use FFmpeg’s AVFoundation input. Older systems and builds without the bundled ScreenCaptureKit helper use AVFoundation for displays too. Individual window capture and playback audio recording are currently Windows-only.
 
-For live capture, Studio looks for a dedicated Python environment in your home folder before using the system interpreter. To prepare it on an Apple Silicon Mac with Python 3 installed, run
+Run `bash scripts/install-studio-macos.sh` from the checkout. This sets up a private Python environment in `~/.adovinci/studio`, installs NumPy, OpenCV and ONNX Runtime, and verifies that the model loads. Reopen Recording Studio after setup. Python 3 and FFmpeg are prerequisites.
 
-```sh
-python3 -m venv "$HOME/.adovinci/studio"
-"$HOME/.adovinci/studio/bin/python3" -m pip install numpy opencv-python-headless onnxruntime
-```
+To download just the [MobileNetV3 FP32 model](https://github.com/PeterL1n/RobustVideoMatting/releases/tag/v1.0.0), run `bash scripts/install-studio-macos.sh --model-only`. The installer reuses a verified copy in `~/.adovinci/models` and checks SHA-256 `88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828` before replacing the file. Update the release URL and checksum together when adopting a new version.
 
-For background removal, copy the [Robust Video Matting model](https://github.com/PeterL1n/RobustVideoMatting/releases/tag/v1.0.0) to `~/.adovinci/models/rvm_mobilenetv3_fp32.onnx`. The Windows setup uses the same file. Its SHA-256 is `88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828`. Start with Fast on CPU. Global shortcuts and DirectML are Windows-only.
+For an internal build with the model included, use `bash scripts/package-macos.sh --with-studio-model` in place of the standard packaging command. The app prefers the signed bundle’s copy. Python packages and FFmpeg remain external. Review the [upstream licence](https://github.com/PeterL1n/RobustVideoMatting/blob/master/LICENSE) and model redistribution terms before public distribution.
+
+Start with Fast on CPU. Global shortcuts and DirectML are Windows-only.
 
 Existing Travel projects that include a webcam mask can preview it using FFmpeg alone. Generate masks before packing a trip because the full-resolution originals stay on the desktop. Keep the entire travel folder together and use preview mode until you return the edits.
 

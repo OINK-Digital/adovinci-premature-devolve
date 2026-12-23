@@ -149,6 +149,19 @@ fn python(mode: &str) -> Command {
     let mut c = command(if cfg!(windows) { "python" } else { "python3" });
     c.args(["-I", "-X", "utf8", "-c", include_str!("studio.py"), mode]);
     #[cfg(target_os = "macos")]
+    if let Ok(exe) = std::env::current_exe() {
+        let helper = exe.with_file_name("ado-screen");
+        if helper.is_file() {
+            c.env("ADOVINCI_SCREEN_HELPER", helper);
+        }
+        if let Some(contents) = exe.parent().and_then(|dir| dir.parent()) {
+            let models = contents.join("Resources/models");
+            if models.is_dir() {
+                c.env("ADOVINCI_BUNDLED_MODELS", models);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
     if let Some(path) = std::env::var_os("PATH") {
         c.env(
             "PATH",
@@ -208,6 +221,7 @@ fn list() -> Result<Devices> {
 // Latest frames replace stale previews. An idle UI cannot back up capture or encoding.
 #[derive(Default)]
 struct Preview {
+    screen_ended: Option<String>,
     screen: Option<ColorImage>,
     camera: Option<(::image::RgbaImage, bool)>,
     keys: Vec<u8>,
@@ -254,6 +268,11 @@ impl Worker {
                     stdout.read_exact(&mut data)?;
                     match header[0] {
                         b'D' => return Ok(()),
+                        b'W' => {
+                            let mut slot = latest.lock().unwrap();
+                            slot.screen = None;
+                            slot.screen_ended = Some(String::from_utf8(data)?);
+                        }
                         b'H' => latest.lock().unwrap().registered = data,
                         b'K' => latest.lock().unwrap().keys.extend(data),
                         b'P' => {
@@ -263,6 +282,9 @@ impl Worker {
                             let rgba = ::image::load_from_memory(&data)?.into_rgba8();
                             let mut slot = latest.lock().unwrap();
                             if tag == b'S' {
+                                if slot.screen_ended.is_some() {
+                                    continue;
+                                }
                                 slot.screen = Some(ColorImage::from_rgba_unmultiplied(
                                     [rgba.width() as _, rgba.height() as _],
                                     &rgba,
@@ -280,6 +302,11 @@ impl Worker {
             let status = child.wait();
             let bytes = errors.join().unwrap_or_default();
             let message = String::from_utf8_lossy(&bytes);
+            // Show the stream failure without unrelated AVFoundation warnings.
+            let message = message.lines().last()
+                .and_then(|line| line.strip_prefix("RuntimeError: "))
+                .filter(|line| line.starts_with("Screen ") || line.starts_with("Webcam "))
+                .unwrap_or(&message);
             let _ = tx.send(match status {
                 Ok(s) if s.success() => read,
                 _ => Err(anyhow::anyhow!("Recording worker stopped. {message}")),
@@ -547,6 +574,13 @@ impl Studio {
         self.pressed.append(&mut latest.keys);
         let camera = latest.camera.take();
         let screen = latest.screen.take();
+        if let Some(reason) = &latest.screen_ended {
+            self.screen = None;
+            self.message.clone_from(reason);
+            if self.countdown.take().is_some() {
+                self.open = true;
+            }
+        }
         drop(latest);
         let camera = camera.map(|(rgba, masked)| {
             self.masked = masked;
@@ -850,8 +884,8 @@ impl Editor {
                         (&mut st.layout.display, &st.devices.screens),
                         (&mut st.layout.webcam, &st.devices.cameras),
                     ] {
-                        if key.is_empty()
-                            && let Some(first) = choices.first()
+                        if let Some(first) = choices.first()
+                            && (key.is_empty() || first.1.first().is_some_and(|arg| arg == "mac-picker"))
                         {
                             key.clone_from(&first.0)
                         }
@@ -1048,16 +1082,26 @@ impl Layout {
 }
 
 fn choose(ui: &mut Ui, id: &str, value: &mut String, choices: &[Source]) {
+    // Keep FFmpeg's original names as keys for saved layouts.
+    let label = |name: &str| {
+        if cfg!(target_os = "macos") && id == "display"
+            && let Some(n) = name.strip_prefix("Capture screen ")
+                .and_then(|index| index.parse::<u32>().ok())
+        {
+            return format!("Display {}", n + 1);
+        }
+        name.to_owned()
+    };
     ComboBox::from_id_salt(id)
         .width(ui.available_width() - 12.)
         .selected_text(if value.is_empty() {
-            "Choose source"
+            "Choose source".to_owned()
         } else {
-            value.as_str()
+            label(value)
         })
         .show_ui(ui, |ui| {
             for (name, _) in choices {
-                ui.selectable_value(value, name.clone(), name);
+                ui.selectable_value(value, name.clone(), label(name));
             }
         });
 }
@@ -1069,7 +1113,8 @@ impl Studio {
         ui.add_enabled_ui(!connected && self.loading.is_none(), |ui| {
             let l = &mut self.layout;
             let old_input = l.input.clone();
-            if ui.checkbox(&mut l.screen, "Screen or window").changed() && !l.screen {
+            let screen_label = if cfg!(target_os = "macos") { "Screen" } else { "Screen or window" };
+            if ui.checkbox(&mut l.screen, screen_label).changed() && !l.screen {
                 l.side = false;
                 if l.camera {
                     l.x = 0.5;
@@ -1080,7 +1125,11 @@ impl Studio {
                 }
             }
             if l.screen {
-                choose(ui, "display", &mut l.display, &self.devices.screens);
+                if self.devices.screens.first().and_then(|s| s.1.first()).is_some_and(|a| a == "mac-picker") {
+                    ui.small("Choose a display in the macOS picker when you start preview.");
+                } else {
+                    choose(ui, "display", &mut l.display, &self.devices.screens);
+                }
             }
             ui.checkbox(&mut l.camera, "Webcam");
             if l.camera {
