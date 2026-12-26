@@ -981,7 +981,7 @@ fn make_graph(
         c.arg("-filter_complex").arg(filters);
     } else {
         fs::write(dir.join("graph.txt"), filters)?;
-        c.args(["-filter_complex_script", "graph.txt"]);
+        c.args([ffmpeg_options().graph_file, "graph.txt"]);
     }
     if mode == "both" {
         return Ok(inputs);
@@ -1176,13 +1176,31 @@ pub(crate) fn mix_samples(s: &Store, p: &Project, o: &Output, cancel: &Cancel) -
     Ok(raw)
 }
 
-// Older FFmpeg builds only report packets after the encoder drains its queue.
-fn supports_frame_stats() -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        ff().args(["-h", "full"])
+struct FfmpegOptions {
+    graph_file: &'static str,
+    frame_stats: bool,
+}
+
+fn ffmpeg_options() -> &'static FfmpegOptions {
+    static OPTIONS: std::sync::OnceLock<FfmpegOptions> = std::sync::OnceLock::new();
+    OPTIONS.get_or_init(|| {
+        let stdout = ff()
+            .args(["-h", "full"])
             .output()
-            .is_ok_and(|help| String::from_utf8_lossy(&help.stdout).contains("-stats_enc_pre_fmt"))
+            .map(|output| output.stdout)
+            .unwrap_or_default();
+        let help = String::from_utf8_lossy(&stdout);
+        // FFmpeg 7 deprecated the script option. Newer builds may omit it entirely.
+        let legacy = help.contains("-filter_complex_script") && !help.contains("-/filter_complex");
+        FfmpegOptions {
+            graph_file: if legacy {
+                "-filter_complex_script"
+            } else {
+                "-/filter_complex"
+            },
+            // Older builds only report packets after the encoder drains its queue.
+            frame_stats: help.contains("-stats_enc_pre_fmt"),
+        }
     })
 }
 
@@ -1304,7 +1322,7 @@ pub fn export(
                     rate_control(&mut c, &o);
                 }
             }
-            let frames_in = (pass == "video" && supports_frame_stats()).then(|| {
+            let frames_in = (pass == "video" && ffmpeg_options().frame_stats).then(|| {
                 let stats = format!("{name}.frames");
                 c.arg("-stats_enc_pre:v:0")
                     .arg(&stats)
