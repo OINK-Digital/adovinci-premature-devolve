@@ -842,7 +842,11 @@ fn make_graph(
                 }
             } else {
                 lines.push(format!("[v{top}]split[under{n}][fx{n}]"));
-                f = format!("[fx{n}]trim=start={delay}:duration={d},setpts=PTS-STARTPTS")
+                f = format!(
+                    "[fx{n}]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS",
+                    start - o.start,
+                    stop - o.start
+                )
             }
             if chain.is_empty() {
                 f += ",format=rgba"
@@ -931,14 +935,17 @@ fn make_graph(
                 pos("y", 0.),
                 pos("anchor_y", 0.5)
             );
-            let end = delay + d;
+            // The base runs at project fps until the final resample. FFmpeg's
+            // t = pts * time_base can round below frame / fps (e.g. 23 at
+            // 30 fps), skipping the incoming picture on an exact cut.
+            let active = format!("gte(n,{})*lt(n,{})", start - o.start, stop - o.start);
             if matches!(
                 x.blend.as_str(),
                 "screen" | "multiply" | "overlay" | "addition"
             ) {
-                lines.push(format!("[{base}]split[orig{n}][copy{n}];[copy{n}][layer{n}]overlay={xy}:format=auto:eof_action=pass[over{n}];[orig{n}][over{n}]blend=all_mode={}:enable='gte(t,{delay})*lt(t,{end})'[v{top}]",x.blend))
+                lines.push(format!("[{base}]split[orig{n}][copy{n}];[copy{n}][layer{n}]overlay={xy}:format=auto:eof_action=pass[over{n}];[orig{n}][over{n}]blend=all_mode={}:enable='{active}'[v{top}]",x.blend))
             } else {
-                lines.push(format!("[{base}][layer{n}]overlay={xy}:format=auto:eof_action=pass:enable='gte(t,{delay})*lt(t,{end})'[v{top}]"))
+                lines.push(format!("[{base}][layer{n}]overlay={xy}:format=auto:eof_action=pass:enable='{active}'[v{top}]"))
             }
         }
     }
@@ -1688,6 +1695,34 @@ mod animation_tests {
         o.cbr = false;
         o.mbps = 0.;
         assert!(args(&o).contains("-rc vbr -cq 18 -b:v 0"));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_cuts_keep_the_first_frame_in_offset_preview_windows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("cuts.ado"))?;
+        let token = Cancel::default();
+        let path = dir.path().join("red.mp4");
+        run(
+            ff().args(["-f", "lavfi", "-i", "color=red:s=160x90:r=30:d=2", "-c:v", "libx264"])
+                .arg(&path),
+            &token,
+        )?;
+        let asset = probe(&store, &path)?;
+        let p = Project::default().apply(&[
+            json!({"op":"settings","value":{"fps":30}}),
+            json!({"op":"add_media","value":asset}),
+            json!({"op":"place","value":{"track":"V1","media":asset.id,"start":1488,"len":23}}),
+            json!({"op":"place","value":{"track":"V1","media":asset.id,"start":1511,"len":23}}),
+            json!({"op":"place","value":{"track":"V1","media":asset.id,"start":1534,"len":2}}),
+        ])?;
+        for count in [24, 48] {
+            let output = frames(&store, &p, 1488, count, 160, false, false, &token)?;
+            for (i, frame) in output.rgb.chunks_exact(160 * 90 * 3).enumerate() {
+                assert!(frame[0] > 200, "missing picture at frame {}", 1488 + i);
+            }
+        }
         Ok(())
     }
 

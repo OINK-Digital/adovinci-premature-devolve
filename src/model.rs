@@ -224,6 +224,15 @@ impl Default for Clip {
     }
 }
 impl Clip {
+    pub(crate) fn default_motion(&mut self, media: &Media) {
+        if media.spherical && !media.still && media.width > 0 && self.effects.is_empty() {
+            self.effects.push(Effect {
+                kind: "stabilize".into(),
+                ..Default::default()
+            });
+        }
+    }
+
     pub fn end(&self) -> i64 {
         self.start.saturating_add(self.len)
     }
@@ -796,6 +805,12 @@ impl Project {
             mode @ ("place" | "append" | "insert" | "overwrite") => {
                 let mut c: Clip = serde_json::from_value(v.clone())?;
                 self.unlocked(&c.track)?;
+                // Explicit effects (including []) preserve pasted clips and opt-outs.
+                if v.get("effects").is_none() && self.track(&c.track)?.kind == "video" {
+                    if let Ok(media) = self.asset(&c.media) {
+                        c.default_motion(media);
+                    }
+                }
                 ensure!(
                     c.start >= 0 && c.len > 0 && c.end() <= 1000000000,
                     "invalid interval"
@@ -993,6 +1008,10 @@ impl Project {
                 a.start = c.start;
             }
             ops.push(json!({"op":if mode=="append"{"place"}else{mode},"value":a}))
+        }
+        // Apply after making the linked audio copy.
+        if self.track(track)?.kind == "video" {
+            c.default_motion(m);
         }
         ops.push(json!({"op":mode,"value":c}));
         Ok(ops)

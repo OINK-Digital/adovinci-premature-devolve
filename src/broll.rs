@@ -31,6 +31,9 @@ pub fn place(p: &mut Project, op: &Value) -> Result<()> {
         );
     }
     let m = p.asset(&video.media)?;
+    if op["value"].get("effects").is_none() {
+        video.default_motion(m);
+    }
     ensure!(
         video.len > 0 && video.start >= 0 && video.end() <= 1_000_000_000,
         "invalid B-roll range"

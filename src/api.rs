@@ -13,7 +13,13 @@ pub fn source(p: &Project, m: &Media) -> Result<Project> {
         after: String::new(),
         ..m.clone()
     });
-    let ops = q.place(m, if m.width == 0 { "A1" } else { "V1" }, 0, "place", true)?;
+    let mut ops = q.place(m, if m.width == 0 { "A1" } else { "V1" }, 0, "place", true)?;
+    // Standalone source reads must not inherit timeline motion correction.
+    if m.spherical {
+        for op in &mut ops {
+            op["value"]["effects"] = json!([]);
+        }
+    }
     q.apply(&ops)
 }
 pub fn attach(s: &Store, m: &Media, key: &str, path: &Path) -> Result<Value> {

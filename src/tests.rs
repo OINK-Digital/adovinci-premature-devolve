@@ -284,6 +284,34 @@ fn two_lens_draft_is_preview_only() -> Result<()> {
     Ok(())
 }
 #[test]
+fn spherical_stabilization_is_a_video_placement_default() -> Result<()> {
+    let mut p = Project::default();
+    let m = Media {
+        id: "sphere".into(),
+        width: 3840,
+        height: 1920,
+        duration: 3.,
+        spherical: true,
+        audio: true,
+        ..Default::default()
+    };
+    p.media.push(m.clone());
+    let q = p.apply(&p.place(&m, "V1", 0, "place", true)?)?;
+    let video = q.clips.iter().find(|c| c.track == "V1").unwrap();
+    assert_eq!(video.effects.len(), 1);
+    assert_eq!(video.effects[0].kind, "stabilize");
+    assert!(q.clips.iter().filter(|c| c.track == "A1").all(|c| c.effects.is_empty()));
+    assert!(api::source(&p, &m)?.clips.iter().all(|c| c.effects.is_empty()));
+    let q = p.apply(&[
+        json!({"op":"place","value":{"media":"sphere","track":"V1","len":30,"effects":[]}}),
+        json!({"op":"place","value":{"media":"sphere","track":"V1","start":30,"len":30}}),
+    ])?;
+    assert!(q.clips[0].effects.is_empty());
+    assert_eq!(q.clips[1].effects[0].kind, "stabilize");
+    Ok(())
+}
+
+#[test]
 fn linked_append_uses_video_end() -> Result<()> {
     let mut p = Project::default();
     let m = Media {
